@@ -237,6 +237,11 @@ func (m *SSHModule) Run(ctx context.Context, sys *system.Context, cfg *types.Con
 	if err != nil {
 		return fmt.Errorf("cannot capture pre-mutation state: %w", err)
 	}
+	if journal.reloadTarget.socketActivated {
+		if _, err := sshSocketService(ctx, journal.reloadTarget.unit); err != nil {
+			return fmt.Errorf("cannot safely reload socket-activated SSH: %w", err)
+		}
+	}
 
 	// A requested replacement key must be installed before any SSH daemon or
 	// firewall mutation. Otherwise a key-write failure can strand a prepared
