@@ -517,16 +517,3 @@ func cpuInfoHasAVX2(content string) bool {
 	}
 	return false
 }
-
-func rejectSymlinkPaths(paths ...string) error {
-	for _, path := range paths {
-		info, err := os.Lstat(path)
-		if err == nil && info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing to modify %s: it is a symlink", path)
-		}
-		if err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("failed to inspect %s: %w", path, err)
-		}
-	}
-	return nil
-}
