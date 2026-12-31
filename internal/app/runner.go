@@ -25,7 +25,8 @@ type Runner struct {
 // RunResult records non-fatal module failures from one run. Callers can use it
 // to avoid launching a module whose prerequisite only produced a warning.
 type RunResult struct {
-	failedModules map[string]bool
+	failedModules    map[string]bool
+	completedModules map[string]bool
 }
 
 // ErrModulesFailed marks a run that continued past recoverable module failures
@@ -36,6 +37,11 @@ var ErrModulesFailed = errors.New("one or more modules failed")
 // its required modules failed during this run.
 func (r *RunResult) ModuleFailed(moduleID string) bool {
 	return r != nil && r.failedModules[moduleID]
+}
+
+// ModuleCompleted reports whether the module ran and completed successfully.
+func (r *RunResult) ModuleCompleted(moduleID string) bool {
+	return r != nil && r.completedModules[moduleID]
 }
 
 // FailedModuleIDs returns failed and dependency-skipped module IDs in stable
@@ -90,7 +96,7 @@ func (r *Runner) Run(ctx context.Context, cfg *types.Config, ids []string) error
 // RunWithResult executes the given modules in dependency order and returns
 // non-fatal failures alongside any fatal error.
 func (r *Runner) RunWithResult(ctx context.Context, cfg *types.Config, ids []string) (*RunResult, error) {
-	result := &RunResult{failedModules: make(map[string]bool)}
+	result := &RunResult{failedModules: make(map[string]bool), completedModules: make(map[string]bool)}
 	ordered, err := r.registry.ResolveOrder(ids)
 	if err != nil {
 		return result, fmt.Errorf("dependency resolution failed: %w", err)
@@ -167,6 +173,7 @@ func (r *Runner) RunWithResult(ctx context.Context, cfg *types.Config, ids []str
 			continue
 		}
 
+		result.completedModules[id] = true
 		r.log.Successf(i18n.T("runner_completed"), m.Name())
 	}
 

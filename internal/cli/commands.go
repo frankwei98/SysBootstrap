@@ -222,20 +222,20 @@ func RunCmd(ctx context.Context, registry *modules.Registry) error {
 	// Execute
 	runner := app.NewRunner(registry, sys, log)
 	runner.SetSSHCheckpoint(ui.NewSSHCheckpointFunc())
-	runErr := runner.Run(ctx, cfg, ordered)
-	if runErr != nil && !isRecoverableRunnerFailure(runErr) {
-		return normalizeSSHRunnerError(ctx, runErr)
+	result, err := runner.RunWithResult(ctx, cfg, ordered)
+	if err != nil {
+		return normalizeSSHRunnerError(ctx, err)
 	}
-
+	runErr := result.Err()
 	if runErr == nil {
 		log.Success(i18n.T("runner_all_done"))
 	} else {
 		log.Warnf(i18n.T("runner_completed_with_warnings"), runErr)
 	}
-	if needsShellReloadHint(ordered) {
+	if result.ModuleCompleted("node") || result.ModuleCompleted("ai") {
 		log.Warnf(i18n.T("shell_reload_hint"), shellReloadCommand())
 	}
-	return nil
+	return runErr
 }
 
 // PlanCmd handles the `plan` command.
@@ -487,10 +487,6 @@ func ModuleCmd(ctx context.Context, registry *modules.Registry, moduleID string)
 		log.Warnf(i18n.T("shell_reload_hint"), shellReloadCommand())
 	}
 	return nil
-}
-
-func isRecoverableRunnerFailure(err error) bool {
-	return errors.Is(err, app.ErrModulesFailed)
 }
 
 func normalizeSSHRunnerError(ctx context.Context, err error) error {
