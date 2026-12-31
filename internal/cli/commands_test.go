@@ -307,7 +307,7 @@ func TestResolveRunMode_EnvUser(t *testing.T) {
 	os.Setenv("SYS_BOOTSTRAP_RUN_MODE", "user")
 	defer os.Unsetenv("SYS_BOOTSTRAP_RUN_MODE")
 
-	mode, err := resolveRunMode(false)
+	mode, err := resolveRunMode(context.Background(), false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -320,7 +320,7 @@ func TestResolveRunMode_EnvFull(t *testing.T) {
 	os.Setenv("SYS_BOOTSTRAP_RUN_MODE", "full")
 	defer os.Unsetenv("SYS_BOOTSTRAP_RUN_MODE")
 
-	mode, err := resolveRunMode(false)
+	mode, err := resolveRunMode(context.Background(), false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -333,7 +333,7 @@ func TestResolveRunMode_EnvInvalid(t *testing.T) {
 	os.Setenv("SYS_BOOTSTRAP_RUN_MODE", "invalid")
 	defer os.Unsetenv("SYS_BOOTSTRAP_RUN_MODE")
 
-	_, err := resolveRunMode(false)
+	_, err := resolveRunMode(context.Background(), false)
 	if err == nil {
 		t.Error("expected error for invalid SYS_BOOTSTRAP_RUN_MODE")
 	}
@@ -370,7 +370,7 @@ func TestDoctorCmdPrintsConclusion(t *testing.T) {
 func TestResolveRunMode_NonInteractiveWithoutEnvFails(t *testing.T) {
 	os.Unsetenv("SYS_BOOTSTRAP_RUN_MODE")
 
-	_, err := resolveRunMode(false)
+	_, err := resolveRunMode(context.Background(), false)
 	if err == nil {
 		t.Fatal("expected error when no run mode env is set and terminal is non-interactive")
 	}
@@ -411,7 +411,7 @@ func TestIsInteractiveTerminalFalseForPipes(t *testing.T) {
 func TestResolveRunMode_NonInteractive_NoEnv(t *testing.T) {
 	os.Unsetenv("SYS_BOOTSTRAP_RUN_MODE")
 
-	_, err := resolveRunMode(false)
+	_, err := resolveRunMode(context.Background(), false)
 	if err == nil {
 		t.Error("expected error when non-interactive and no env var")
 	}
@@ -485,7 +485,7 @@ func TestPreviewPlanConfigDoesNotSetSSHPort(t *testing.T) {
 
 func TestConfigCmdRejectsInvalidArguments(t *testing.T) {
 	for _, args := range [][]string{{"unknown", "value"}, {"language"}, {"apt-mirror", "default", "extra"}} {
-		if err := ConfigCmd(args); err == nil || !strings.Contains(err.Error(), "config language") {
+		if err := ConfigCmd(context.Background(), args); err == nil || !strings.Contains(err.Error(), "config language") {
 			t.Errorf("ConfigCmd(%q) = %v, want config usage error", args, err)
 		}
 	}

@@ -36,8 +36,21 @@ func (r sshCheckpointInput) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func runForm(ctx context.Context, form *huh.Form) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := form.RunWithContext(ctx); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return err
+	}
+	return nil
+}
+
 // ModuleSelect shows a multi-select for optional modules.
-func ModuleSelect(registry *modules.Registry) ([]string, error) {
+func ModuleSelect(ctx context.Context, registry *modules.Registry) ([]string, error) {
 	var options []huh.Option[string]
 	for _, m := range registry.All() {
 		if m.DefaultEnabled() {
@@ -56,7 +69,7 @@ func ModuleSelect(registry *modules.Registry) ([]string, error) {
 				Value(&selected),
 		),
 	)
-	if err := form.Run(); err != nil {
+	if err := runForm(ctx, form); err != nil {
 		return nil, err
 	}
 	return selected, nil
@@ -65,7 +78,7 @@ func ModuleSelect(registry *modules.Registry) ([]string, error) {
 // ModuleSelectFiltered shows a multi-select for optional modules, filtered to
 // only include modules whose IDs are in allowedIDs. Used for user-level mode
 // where root-required modules should not appear.
-func ModuleSelectFiltered(registry *modules.Registry, allowedIDs map[string]bool) ([]string, error) {
+func ModuleSelectFiltered(ctx context.Context, registry *modules.Registry, allowedIDs map[string]bool) ([]string, error) {
 	var options []huh.Option[string]
 	for _, m := range registry.All() {
 		if m.DefaultEnabled() {
@@ -87,14 +100,14 @@ func ModuleSelectFiltered(registry *modules.Registry, allowedIDs map[string]bool
 				Value(&selected),
 		),
 	)
-	if err := form.Run(); err != nil {
+	if err := runForm(ctx, form); err != nil {
 		return nil, err
 	}
 	return selected, nil
 }
 
 // SSHConfigForm collects SSH module configuration.
-func SSHConfigForm(cfg *types.Config, sys *system.Context) error {
+func SSHConfigForm(ctx context.Context, cfg *types.Config, sys *system.Context) error {
 	port := fmt.Sprintf("%d", cfg.SSHPort)
 	if port == "0" {
 		port = strconv.Itoa(modules.DefaultSSHPort)
@@ -138,7 +151,7 @@ func SSHConfigForm(cfg *types.Config, sys *system.Context) error {
 	}
 
 	form := huh.NewForm(groups...)
-	if err := form.Run(); err != nil {
+	if err := runForm(ctx, form); err != nil {
 		return err
 	}
 
@@ -162,7 +175,7 @@ func SSHConfigForm(cfg *types.Config, sys *system.Context) error {
 					Value(&key),
 			),
 		)
-		if err := keyForm.Run(); err != nil {
+		if err := runForm(ctx, keyForm); err != nil {
 			return err
 		}
 		cfg.SSHPublicKey = strings.TrimSpace(key)
@@ -171,7 +184,7 @@ func SSHConfigForm(cfg *types.Config, sys *system.Context) error {
 }
 
 // UserConfigForm collects user module configuration.
-func UserConfigForm(cfg *types.Config) error {
+func UserConfigForm(ctx context.Context, cfg *types.Config) error {
 	usernameForm := huh.NewForm(
 		huh.NewGroup(
 			huh.NewInput().
@@ -187,7 +200,7 @@ func UserConfigForm(cfg *types.Config) error {
 				Value(&cfg.NewUsername),
 		),
 	)
-	if err := usernameForm.Run(); err != nil {
+	if err := runForm(ctx, usernameForm); err != nil {
 		return err
 	}
 
@@ -221,7 +234,7 @@ func UserConfigForm(cfg *types.Config) error {
 				Value(&cfg.UserAddKey),
 		),
 	)
-	if err := form.Run(); err != nil {
+	if err := runForm(ctx, form); err != nil {
 		return err
 	}
 	cfg.UserShell = shell
@@ -235,7 +248,7 @@ func UserConfigForm(cfg *types.Config) error {
 					Value(&passwordlessSudo),
 			),
 		)
-		if err := sudoForm.Run(); err != nil {
+		if err := runForm(ctx, sudoForm); err != nil {
 			return err
 		}
 		cfg.UserPasswordlessSudo = passwordlessSudo
@@ -254,7 +267,7 @@ func UserConfigForm(cfg *types.Config) error {
 					Value(&source),
 			),
 		)
-		if err := sourceForm.Run(); err != nil {
+		if err := runForm(ctx, sourceForm); err != nil {
 			return err
 		}
 		cfg.UserKeySource = source
@@ -271,7 +284,7 @@ func UserConfigForm(cfg *types.Config) error {
 						Value(&key),
 				),
 			)
-			if err := keyForm.Run(); err != nil {
+			if err := runForm(ctx, keyForm); err != nil {
 				return err
 			}
 			cfg.UserPublicKey = strings.TrimSpace(key)
@@ -291,7 +304,7 @@ func UserConfigForm(cfg *types.Config) error {
 						Value(&ghUser),
 				),
 			)
-			if err := ghForm.Run(); err != nil {
+			if err := runForm(ctx, ghForm); err != nil {
 				return err
 			}
 			cfg.UserGitHubUser = strings.TrimSpace(ghUser)
@@ -317,7 +330,7 @@ func UserConfigForm(cfg *types.Config) error {
 						Value(&confirmed),
 				),
 			)
-			if err := confirmationForm.Run(); err != nil {
+			if err := runForm(ctx, confirmationForm); err != nil {
 				return err
 			}
 			if !confirmed {
@@ -337,13 +350,13 @@ func UserConfigForm(cfg *types.Config) error {
 			summary = check.Message
 		}
 	}
-	if err := huh.NewForm(
+	if err := runForm(ctx, huh.NewForm(
 		huh.NewGroup(
 			huh.NewNote().
 				Title(i18n.T("form_user_state_title")).
 				Description(summary),
 		),
-	).Run(); err != nil {
+	)); err != nil {
 		return err
 	}
 
@@ -351,7 +364,7 @@ func UserConfigForm(cfg *types.Config) error {
 }
 
 // SSHKeygenForm collects ssh_keygen module configuration.
-func SSHKeygenForm(cfg *types.Config, sys *system.Context) error {
+func SSHKeygenForm(ctx context.Context, cfg *types.Config, sys *system.Context) error {
 	keyType := "ed25519"
 	comment := ""
 
@@ -377,7 +390,7 @@ func SSHKeygenForm(cfg *types.Config, sys *system.Context) error {
 				Value(&comment),
 		),
 	)
-	if err := form.Run(); err != nil {
+	if err := runForm(ctx, form); err != nil {
 		return err
 	}
 
@@ -388,14 +401,14 @@ func SSHKeygenForm(cfg *types.Config, sys *system.Context) error {
 
 	// Ask about overwrite if the selected key path already exists
 	if keyExists {
-		if err := huh.NewForm(
+		if err := runForm(ctx, huh.NewForm(
 			huh.NewGroup(
 				huh.NewConfirm().
 					Title(fmt.Sprintf(i18n.T("form_keygen_overwrite"), keyFile)).
 					Description(i18n.T("form_keygen_overwrite_desc")).
 					Value(&cfg.KeygenOverwrite),
 			),
-		).Run(); err != nil {
+		)); err != nil {
 			return err
 		}
 	}
@@ -480,7 +493,7 @@ func NewSSHCheckpointFunc() types.CheckpointFunc {
 }
 
 // ConfirmRun shows the execution plan and asks for confirmation.
-func ConfirmRun(planText string) (bool, error) {
+func ConfirmRun(ctx context.Context, planText string) (bool, error) {
 	var confirm bool
 	form := huh.NewForm(
 		huh.NewGroup(
@@ -493,7 +506,7 @@ func ConfirmRun(planText string) (bool, error) {
 				Value(&confirm),
 		),
 	)
-	if err := form.Run(); err != nil {
+	if err := runForm(ctx, form); err != nil {
 		return false, err
 	}
 	return confirm, nil
@@ -507,7 +520,7 @@ type UninstallItemOption struct {
 
 // UninstallSelectForm shows a multi-select for uninstallable items.
 // items is a slice of (id, label) pairs pre-formatted by the caller.
-func UninstallSelectForm(items []UninstallItemOption) ([]string, error) {
+func UninstallSelectForm(ctx context.Context, items []UninstallItemOption) ([]string, error) {
 	var options []huh.Option[string]
 	for _, item := range items {
 		options = append(options, huh.NewOption(item.Label, item.ID))
@@ -523,14 +536,14 @@ func UninstallSelectForm(items []UninstallItemOption) ([]string, error) {
 				Value(&selected),
 		),
 	)
-	if err := form.Run(); err != nil {
+	if err := runForm(ctx, form); err != nil {
 		return nil, err
 	}
 	return selected, nil
 }
 
 // ConfirmUninstall shows the uninstall plan and asks for confirmation.
-func ConfirmUninstall(planText string) (bool, error) {
+func ConfirmUninstall(ctx context.Context, planText string) (bool, error) {
 	var confirm bool
 	form := huh.NewForm(
 		huh.NewGroup(
@@ -543,14 +556,14 @@ func ConfirmUninstall(planText string) (bool, error) {
 				Value(&confirm),
 		),
 	)
-	if err := form.Run(); err != nil {
+	if err := runForm(ctx, form); err != nil {
 		return false, err
 	}
 	return confirm, nil
 }
 
 // AIConfigForm collects AI module configuration.
-func AIConfigForm(cfg *types.Config) error {
+func AIConfigForm(ctx context.Context, cfg *types.Config) error {
 	selected := []string{"claude-code", "codex"}
 
 	form := huh.NewForm(
@@ -565,7 +578,7 @@ func AIConfigForm(cfg *types.Config) error {
 				Value(&selected),
 		),
 	)
-	if err := form.Run(); err != nil {
+	if err := runForm(ctx, form); err != nil {
 		return err
 	}
 
@@ -584,13 +597,13 @@ func AIConfigForm(cfg *types.Config) error {
 }
 
 // DockerConfigForm collects docker module configuration.
-func DockerConfigForm(cfg *types.Config, sys *system.Context) error {
+func DockerConfigForm(ctx context.Context, cfg *types.Config, sys *system.Context) error {
 	targetUser := cfg.DockerUser
 	if targetUser == "" {
 		targetUser = system.TargetUsername(sys)
 	}
 
-	if err := huh.NewForm(
+	if err := runForm(ctx, huh.NewForm(
 		huh.NewGroup(
 			huh.NewInput().
 				Title(i18n.T("form_docker_user")).
@@ -605,7 +618,7 @@ func DockerConfigForm(cfg *types.Config, sys *system.Context) error {
 				}).
 				Value(&targetUser),
 		),
-	).Run(); err != nil {
+	)); err != nil {
 		return err
 	}
 	cfg.DockerUser = strings.TrimSpace(targetUser)
@@ -617,8 +630,8 @@ func validateDockerTargetUserInput(value string) error {
 }
 
 // TimezoneConfigForm collects timezone module configuration.
-func TimezoneConfigForm(cfg *types.Config, sys *system.Context) error {
-	current, ok := modulesCurrentTimezone()
+func TimezoneConfigForm(ctx context.Context, cfg *types.Config, sys *system.Context) error {
+	current, ok := modulesCurrentTimezone(ctx)
 	selected := cfg.Timezone
 	if selected == "" {
 		if ok && current != "" {
@@ -650,7 +663,7 @@ func TimezoneConfigForm(cfg *types.Config, sys *system.Context) error {
 				Value(&selected),
 		),
 	)
-	if err := form.Run(); err != nil {
+	if err := runForm(ctx, form); err != nil {
 		return err
 	}
 
@@ -661,7 +674,7 @@ func TimezoneConfigForm(cfg *types.Config, sys *system.Context) error {
 		}
 		return nil
 	case "__custom__":
-		if err := huh.NewForm(
+		if err := runForm(ctx, huh.NewForm(
 			huh.NewGroup(
 				huh.NewInput().
 					Title(i18n.T("form_timezone_custom")).
@@ -675,7 +688,7 @@ func TimezoneConfigForm(cfg *types.Config, sys *system.Context) error {
 					}).
 					Value(&custom),
 			),
-		).Run(); err != nil {
+		)); err != nil {
 			return err
 		}
 		cfg.Timezone = strings.TrimSpace(custom)
@@ -686,14 +699,14 @@ func TimezoneConfigForm(cfg *types.Config, sys *system.Context) error {
 }
 
 // Fail2banConfigForm collects fail2ban module configuration.
-func Fail2banConfigForm(cfg *types.Config) error {
+func Fail2banConfigForm(ctx context.Context, cfg *types.Config) error {
 	maxRetry := fmt.Sprintf("%d", maxInt(cfg.Fail2banMaxRetry, 5))
 	findTime := defaultString(cfg.Fail2banFindTime, "10m")
 	banTime := defaultString(cfg.Fail2banBanTime, "1h")
 	backend := defaultString(cfg.Fail2banBackend, "systemd")
 	ignoreIP := strings.TrimSpace(cfg.Fail2banIgnoreIP)
 
-	if err := huh.NewForm(
+	if err := runForm(ctx, huh.NewForm(
 		huh.NewGroup(
 			huh.NewNote().
 				Title("Protected SSH port(s)").
@@ -732,7 +745,7 @@ func Fail2banConfigForm(cfg *types.Config) error {
 				Validate(validateFail2banIgnoreIP).
 				Value(&ignoreIP),
 		),
-	).Run(); err != nil {
+	)); err != nil {
 		return err
 	}
 
@@ -748,9 +761,9 @@ func Fail2banConfigForm(cfg *types.Config) error {
 	return nil
 }
 
-func modulesCurrentTimezone() (string, bool) {
-	res, err := system.Run("timedatectl", "show", "--property=Timezone", "--value")
-	if err != nil || res.ExitCode != 0 {
+func modulesCurrentTimezone(ctx context.Context) (string, bool) {
+	res, err := system.RunWithContext(ctx, "timedatectl", "show", "--property=Timezone", "--value")
+	if err != nil || res == nil || res.ExitCode != 0 {
 		return "", false
 	}
 	value := strings.TrimSpace(res.Stdout)

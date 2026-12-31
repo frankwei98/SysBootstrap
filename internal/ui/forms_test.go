@@ -148,7 +148,7 @@ func TestSelectedSSHKeyPathUsesSelectedAlgorithm(t *testing.T) {
 
 func TestTimezoneConfigFormOmitsKeepOptionWhenCurrentTimezoneUnknown(t *testing.T) {
 	cfg := &types.Config{}
-	current, ok := modulesCurrentTimezone()
+	current, ok := modulesCurrentTimezone(context.Background())
 	selected := cfg.Timezone
 	if selected == "" {
 		if ok && current != "" {
@@ -216,5 +216,23 @@ func TestValidateDockerTargetUserInput(t *testing.T) {
 	}
 	if err := validateDockerTargetUserInput("  " + root.Username + "  "); err != nil {
 		t.Fatalf("validate existing Docker target user: %v", err)
+	}
+}
+
+func TestFormsHonorCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := ConfirmRun(ctx, "plan"); !errors.Is(err, context.Canceled) {
+		t.Errorf("ConfirmRun(canceled) = %v, want context.Canceled", err)
+	}
+	if _, err := ModuleSelect(ctx, modules.NewRegistry()); !errors.Is(err, context.Canceled) {
+		t.Errorf("ModuleSelect(canceled) = %v, want context.Canceled", err)
+	}
+	if err := SSHConfigForm(ctx, &types.Config{}, &system.Context{}); !errors.Is(err, context.Canceled) {
+		t.Errorf("SSHConfigForm(canceled) = %v, want context.Canceled", err)
+	}
+	if err := AIConfigForm(ctx, &types.Config{}); !errors.Is(err, context.Canceled) {
+		t.Errorf("AIConfigForm(canceled) = %v, want context.Canceled", err)
 	}
 }
