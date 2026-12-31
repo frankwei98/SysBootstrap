@@ -1,51 +1,28 @@
 package system
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
+	"unicode"
 )
 
-// aptMirrorReplacements defines source -> mirror replacements.
-// Security sources are intentionally excluded to avoid delayed security updates.
-var aptMirrorReplacements = []struct {
-	original string
-	mirror   string
-}{
-	// Debian official
-	{"deb http://deb.debian.org/debian", "deb https://mirrors.cernet.edu.cn/debian"},
-	{"deb-src http://deb.debian.org/debian", "deb-src https://mirrors.cernet.edu.cn/debian"},
-	{"deb https://deb.debian.org/debian", "deb https://mirrors.cernet.edu.cn/debian"},
-	{"deb-src https://deb.debian.org/debian", "deb-src https://mirrors.cernet.edu.cn/debian"},
-	// Ubuntu official (amd64)
-	{"deb http://archive.ubuntu.com/ubuntu", "deb https://mirrors.cernet.edu.cn/ubuntu"},
-	{"deb-src http://archive.ubuntu.com/ubuntu", "deb-src https://mirrors.cernet.edu.cn/ubuntu"},
-	{"deb https://archive.ubuntu.com/ubuntu", "deb https://mirrors.cernet.edu.cn/ubuntu"},
-	{"deb-src https://archive.ubuntu.com/ubuntu", "deb-src https://mirrors.cernet.edu.cn/ubuntu"},
-	// Ubuntu ports (arm64 etc.)
-	{"deb http://ports.ubuntu.com/ubuntu-ports", "deb https://mirrors.cernet.edu.cn/ubuntu-ports"},
-	{"deb-src http://ports.ubuntu.com/ubuntu-ports", "deb-src https://mirrors.cernet.edu.cn/ubuntu-ports"},
-	{"deb https://ports.ubuntu.com/ubuntu-ports", "deb https://mirrors.cernet.edu.cn/ubuntu-ports"},
-	{"deb-src https://ports.ubuntu.com/ubuntu-ports", "deb-src https://mirrors.cernet.edu.cn/ubuntu-ports"},
+// aptMirrorReplacements matches the root URI of an official APT repository.
+var aptMirrorReplacements = map[string]string{
+	"http://deb.debian.org/debian":          "https://mirrors.cernet.edu.cn/debian",
+	"https://deb.debian.org/debian":         "https://mirrors.cernet.edu.cn/debian",
+	"http://archive.ubuntu.com/ubuntu":      "https://mirrors.cernet.edu.cn/ubuntu",
+	"https://archive.ubuntu.com/ubuntu":     "https://mirrors.cernet.edu.cn/ubuntu",
+	"http://ports.ubuntu.com/ubuntu-ports":  "https://mirrors.cernet.edu.cn/ubuntu-ports",
+	"https://ports.ubuntu.com/ubuntu-ports": "https://mirrors.cernet.edu.cn/ubuntu-ports",
 }
 
-// DEB822 URI replacements for .sources files.
-var deb822URIReplacements = []struct {
-	original string
-	mirror   string
-}{
-	{"http://deb.debian.org/debian", "https://mirrors.cernet.edu.cn/debian"},
-	{"https://deb.debian.org/debian", "https://mirrors.cernet.edu.cn/debian"},
-	{"http://archive.ubuntu.com/ubuntu", "https://mirrors.cernet.edu.cn/ubuntu"},
-	{"https://archive.ubuntu.com/ubuntu", "https://mirrors.cernet.edu.cn/ubuntu"},
-	{"http://ports.ubuntu.com/ubuntu-ports", "https://mirrors.cernet.edu.cn/ubuntu-ports"},
-	{"https://ports.ubuntu.com/ubuntu-ports", "https://mirrors.cernet.edu.cn/ubuntu-ports"},
-}
+var deb822FieldWord = regexp.MustCompile(`[^\s]+`)
 
 // securityPatterns lists substrings that identify a security APT source.
 // Any source line containing one of these is left untouched.
@@ -71,7 +48,7 @@ func SwitchAPTMirrorToCernet() (*SwitchResult, func() error, error) {
 	var backups []backupEntry
 
 	// Process /etc/apt/sources.list
-	if changed, bk, err := switchListFile("/etc/apt/sources.list"); err != nil {
+	if changed, bk, err := switchAPTSourceFile("/etc/apt/sources.list"); err != nil {
 		return result, nil, fmt.Errorf("processing /etc/apt/sources.list: %w", err)
 	} else if changed {
 		result.ChangedFiles = append(result.ChangedFiles, "/etc/apt/sources.list")
@@ -81,7 +58,7 @@ func SwitchAPTMirrorToCernet() (*SwitchResult, func() error, error) {
 	// Process /etc/apt/sources.list.d/*.list
 	listFiles, _ := filepath.Glob("/etc/apt/sources.list.d/*.list")
 	for _, f := range listFiles {
-		if changed, bk, err := switchListFile(f); err != nil {
+		if changed, bk, err := switchAPTSourceFile(f); err != nil {
 			processErr := fmt.Errorf("processing %s: %w", f, err)
 			return result, nil, restoreAfterAPTSwitchFailure(processErr, backups)
 		} else if changed {
@@ -93,7 +70,7 @@ func SwitchAPTMirrorToCernet() (*SwitchResult, func() error, error) {
 	// Process /etc/apt/sources.list.d/*.sources (DEB822 format)
 	sourcesFiles, _ := filepath.Glob("/etc/apt/sources.list.d/*.sources")
 	for _, f := range sourcesFiles {
-		if changed, bk, err := switchSourcesFile(f); err != nil {
+		if changed, bk, err := switchAPTSourceFile(f); err != nil {
 			processErr := fmt.Errorf("processing %s: %w", f, err)
 			return result, nil, restoreAfterAPTSwitchFailure(processErr, backups)
 		} else if changed {
@@ -138,17 +115,12 @@ func aptMirrorNeedsSwitchInFiles(paths []string) (bool, error) {
 		}
 
 		original := string(content)
-		if filepath.Ext(path) == ".sources" {
-			if rewriteSourcesContent(original) != original {
-				return true, nil
-			}
-			continue
+		rewritten, err := rewriteAPTSourceContent(path, original)
+		if err != nil {
+			return false, err
 		}
-
-		for _, line := range strings.Split(original, "\n") {
-			if rewriteListLine(line) != line {
-				return true, nil
-			}
+		if rewritten != original {
+			return true, nil
 		}
 	}
 	return false, nil
@@ -163,25 +135,10 @@ type backupEntry struct {
 	xattrs  map[string][]byte
 }
 
-func backupFile(path string) (backupEntry, error) {
-	if err := RejectSymlinkPath(path); err != nil {
-		return backupEntry{}, err
-	}
-	f, info, err := OpenExistingFileNoFollow(path)
+func captureAPTSourceBackup(path string, f *os.File, info os.FileInfo, content []byte) (backupEntry, error) {
+	xattrs, err := CaptureFileXattrs(f)
 	if err != nil {
-		return backupEntry{}, err
-	}
-	content, readErr := io.ReadAll(f)
-	xattrs, xattrErr := CaptureFileXattrs(f)
-	closeErr := f.Close()
-	if readErr != nil {
-		return backupEntry{}, readErr
-	}
-	if xattrErr != nil {
-		return backupEntry{}, fmt.Errorf("capturing extended attributes for %s: %w", path, xattrErr)
-	}
-	if closeErr != nil {
-		return backupEntry{}, closeErr
+		return backupEntry{}, fmt.Errorf("capturing extended attributes for %s: %w", path, err)
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
@@ -226,151 +183,95 @@ func isSecuritySource(line string) bool {
 	return false
 }
 
-// switchListFile processes a traditional .list file. Returns true if any
-// line was changed.
-func switchListFile(path string) (bool, backupEntry, error) {
-	if err := RejectSymlinkPath(path); err != nil {
-		return false, backupEntry{}, err
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return false, backupEntry{}, nil
-		}
-		return false, backupEntry{}, err
-	}
-
-	var lines []string
-	changed := false
-	scanner := bufio.NewScanner(f)
-	// APT options and signed-by values can make source lines larger than the
-	// Scanner default. Accept reasonably large lines and fail before writing if
-	// a malformed file exceeds the explicit bound.
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-		newLine := rewriteListLine(line)
-		if newLine != line {
-			changed = true
-		}
-		lines = append(lines, newLine)
-	}
-	if err := scanner.Err(); err != nil {
-		_ = f.Close()
-		return false, backupEntry{}, fmt.Errorf("reading %s: %w", path, err)
-	}
-	if err := f.Close(); err != nil {
-		return false, backupEntry{}, fmt.Errorf("closing %s: %w", path, err)
-	}
-
-	if !changed {
+// switchAPTSourceFile uses one open descriptor for the source bytes and all
+// metadata needed for replacement and rollback.
+func switchAPTSourceFile(path string) (bool, backupEntry, error) {
+	f, info, err := OpenExistingFileNoFollow(path)
+	if os.IsNotExist(err) {
 		return false, backupEntry{}, nil
 	}
-
-	bk, err := backupFile(path)
 	if err != nil {
 		return false, backupEntry{}, err
 	}
-
-	// Preserve original file mode
-	info, _ := os.Stat(path)
-	mode := os.FileMode(0o644)
-	if info != nil {
-		mode = info.Mode()
+	defer f.Close()
+	content, err := io.ReadAll(f)
+	if err != nil {
+		return false, backupEntry{}, err
 	}
-
-	if err := WriteFileAtomically(path, []byte(strings.Join(lines, "\n")+"\n"), mode); err != nil {
+	original := string(content)
+	rewritten, err := rewriteAPTSourceContent(path, original)
+	if err != nil || rewritten == original {
 		return false, backupEntry{}, err
 	}
 
-	return true, bk, nil
+	backup, err := captureAPTSourceBackup(path, f, info, content)
+	if err != nil {
+		return false, backupEntry{}, err
+	}
+	if err := WriteFileAtomicallyWithOwnerAndXattrs(path, []byte(rewritten), backup.mode, backup.uid, backup.gid, backup.xattrs); err != nil {
+		return false, backupEntry{}, err
+	}
+	return true, backup, nil
 }
 
-// rewriteListLine applies mirror replacements to a single .list line.
-// Skips comments, blank lines, and security sources.
-// Supports optional [key=value ...] options between deb/deb-src and the URI.
+func rewriteAPTSourceContent(path, content string) (string, error) {
+	if filepath.Ext(path) == ".sources" {
+		return rewriteSourcesContent(content), nil
+	}
+	lines := strings.Split(content, "\n")
+	for index, line := range lines {
+		// Leave malformed files with excessively large lines untouched.
+		if len(line) >= 4*1024*1024 {
+			return "", fmt.Errorf("APT source line %d is too long in %s", index+1, path)
+		}
+		lines[index] = rewriteListLine(line)
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+// rewriteListLine locates the URI after the deb type and optional bracketed
+// options. It preserves the original whitespace and any trailing comment.
 func rewriteListLine(line string) string {
-	trimmed := strings.TrimSpace(line)
-	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+	directive := strings.TrimLeftFunc(line, unicode.IsSpace)
+	typeEnd := strings.IndexFunc(directive, unicode.IsSpace)
+	if typeEnd < 0 || (directive[:typeEnd] != "deb" && directive[:typeEnd] != "deb-src") || isSecuritySource(line) {
 		return line
 	}
-	if isSecuritySource(line) {
-		return line
-	}
-
-	// Parse: deb [-src] [options] URI rest...
-	// Extract the deb type prefix, optional [...] block, then the URI.
-	rest := trimmed
-	var debType string
-	if strings.HasPrefix(rest, "deb-src ") {
-		debType = "deb-src"
-		rest = rest[len("deb-src "):]
-	} else if strings.HasPrefix(rest, "deb ") {
-		debType = "deb"
-		rest = rest[len("deb "):]
-	} else {
-		return line
-	}
-
-	// Skip optional [...] options block.
-	// If no closing "]" is found (malformed line), leave rest as-is;
-	// it won't match any known URI and the line is returned unchanged.
+	rest := strings.TrimLeftFunc(directive[typeEnd:], unicode.IsSpace)
 	if strings.HasPrefix(rest, "[") {
-		if idx := strings.Index(rest, "]"); idx >= 0 {
-			rest = strings.TrimSpace(rest[idx+1:])
+		bracketEnd := strings.IndexByte(rest, ']')
+		if bracketEnd < 0 {
+			return line
 		}
+		rest = strings.TrimLeftFunc(rest[bracketEnd+1:], unicode.IsSpace)
 	}
-
-	// Now rest starts with the URI. Try matching against known mirrors.
-	// Note: r.original is always "deb <URI>" or "deb-src <URI>", so
-	// r.original[len(debType)+1:] extracts just the URI portion.
-	for _, r := range aptMirrorReplacements {
-		// Match if the URI starts with this replacement's original URI prefix.
-		if strings.HasPrefix(rest, r.original[len(debType)+1:]) {
-			// Build the expected original full prefix in the line.
-			origURIPrefix := r.original[len(debType)+1:]
-			return strings.Replace(line, origURIPrefix, r.mirror[len(debType)+1:], 1)
-		}
+	uriEnd := strings.IndexFunc(rest, unicode.IsSpace)
+	if uriEnd < 0 {
+		return line
 	}
-
-	return line
+	fields := strings.Fields(rest[uriEnd:])
+	if len(fields) == 0 || hasSecuritySuite(fields[:1]) {
+		return line
+	}
+	offset := len(line) - len(rest)
+	return line[:offset] + replaceAPTURI(rest[:uriEnd]) + rest[uriEnd:]
 }
 
-// switchSourcesFile processes a DEB822 .sources file.
-// Parses stanza-by-stanza and rewrites URIs.
-func switchSourcesFile(path string) (bool, backupEntry, error) {
-	if err := RejectSymlinkPath(path); err != nil {
-		return false, backupEntry{}, err
+func replaceAPTURI(uri string) string {
+	root := strings.TrimRight(uri, "/")
+	if mirror, ok := aptMirrorReplacements[root]; ok {
+		return mirror + uri[len(root):]
 	}
-	content, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return false, backupEntry{}, nil
+	return uri
+}
+
+func hasSecuritySuite(suites []string) bool {
+	for _, suite := range suites {
+		if strings.HasSuffix(strings.ToLower(suite), "-security") {
+			return true
 		}
-		return false, backupEntry{}, err
 	}
-
-	newContent := rewriteSourcesContent(string(content))
-	if newContent == string(content) {
-		return false, backupEntry{}, nil
-	}
-
-	info, _ := os.Stat(path)
-	mode := os.FileMode(0o644)
-	if info != nil {
-		mode = info.Mode()
-	}
-
-	bk, err := backupFile(path)
-	if err != nil {
-		return false, backupEntry{}, err
-	}
-
-	if err := WriteFileAtomically(path, []byte(newContent), mode); err != nil {
-		return false, backupEntry{}, err
-	}
-
-	return true, bk, nil
+	return false
 }
 
 // rewriteSourcesContent rewrites DEB822 .sources content stanza by stanza.
@@ -400,31 +301,33 @@ func rewriteSourcesContent(content string) string {
 	return strings.Join(result, "\n")
 }
 
-// rewriteStanzaLines rewrites URIs in a stanza represented as a slice of lines.
+// rewriteStanzaLines preserves a stanza if any of its suites serves security
+// updates. This includes Ubuntu ports stanzas sharing the main archive URI.
 func rewriteStanzaLines(lines []string) []string {
-	// Check if this stanza is a security source
-	joined := strings.Join(lines, "\n")
-	if isSecuritySource(joined) {
+	if isSecuritySource(strings.Join(lines, "\n")) {
 		return lines
 	}
-
-	var result []string
-	for _, line := range lines {
-		if strings.HasPrefix(strings.TrimSpace(line), "URIs:") {
-			result = append(result, rewriteURILine(line))
-		} else {
-			result = append(result, line)
+	result := append([]string(nil), lines...)
+	var field string
+	for index, line := range lines {
+		trimmed := strings.TrimLeftFunc(line, unicode.IsSpace)
+		if strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		value := line
+		if line == trimmed {
+			name, fieldValue, _ := strings.Cut(line, ":")
+			field = strings.ToLower(name)
+			value = fieldValue
+		}
+		switch field {
+		case "suites":
+			if hasSecuritySuite(strings.Fields(value)) {
+				return lines
+			}
+		case "uris":
+			result[index] = line[:len(line)-len(value)] + deb822FieldWord.ReplaceAllStringFunc(value, replaceAPTURI)
 		}
 	}
 	return result
-}
-
-// rewriteURILine rewrites a DEB822 URIs: line.
-func rewriteURILine(line string) string {
-	for _, r := range deb822URIReplacements {
-		if strings.Contains(line, r.original) {
-			line = strings.ReplaceAll(line, r.original, r.mirror)
-		}
-	}
-	return line
 }
