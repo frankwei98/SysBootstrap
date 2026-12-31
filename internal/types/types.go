@@ -81,9 +81,10 @@ type Config struct {
 
 // Step describes a single action in a plan.
 type Step struct {
-	Module string `json:"module"`
-	Title  string `json:"title"`
-	Detail string `json:"detail"`
-	Status string `json:"status"`
-	Risk   string `json:"risk,omitempty"`
+	Module      string `json:"module"`
+	Title       string `json:"title"`
+	Detail      string `json:"detail"`
+	Status      string `json:"status"`
+	Risk        string `json:"risk,omitempty"`
+	RequiresAPT bool   `json:"-"`
 }

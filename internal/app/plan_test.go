@@ -282,7 +282,7 @@ func TestPlanReportsUnsatisfiedCheckWithPlannedActionsAsPending(t *testing.T) {
 }
 
 func TestPlanChecksReportUnknownUFWState(t *testing.T) {
-	checks := buildPlanChecks(&system.Context{HasUFW: true, UFWStatusKnown: false})
+	checks := buildPlanChecks(&system.Context{HasUFW: true, UFWStatusKnown: false}, false)
 	for _, check := range checks {
 		if check.Name != "ufw" {
 			continue
@@ -296,7 +296,7 @@ func TestPlanChecksReportUnknownUFWState(t *testing.T) {
 }
 
 func TestPlanChecksMarkUnsupportedOSAsFatal(t *testing.T) {
-	checks := buildPlanChecks(&system.Context{OSID: "unsupported-os", OSVersion: "1"})
+	checks := buildPlanChecks(&system.Context{OSID: "unsupported-os", OSVersion: "1"}, false)
 	for _, check := range checks {
 		if check.Name != "os" {
 			continue
@@ -529,4 +529,24 @@ func containsAll(s string, subs []string) bool {
 		}
 	}
 	return true
+}
+
+func TestGeneratePlanRequiresAptOnlyForAptSteps(t *testing.T) {
+	registry := modules.NewRegistry()
+	registry.Register(&stubModule{id: "local"})
+	registry.Register(&stubModule{id: "packages", steps: []types.Step{{Title: "Install packages", RequiresAPT: true}}})
+	sys := &system.Context{OSID: "debian", OSVersion: "12", OSVersionMajor: 12, Arch: "linux/amd64"}
+	for _, id := range []string{"local", "packages"} {
+		plan, err := GeneratePlan(context.Background(), sys, &types.Config{}, registry, []string{id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = plan.Err()
+		if id == "local" && err != nil {
+			t.Fatalf("offline local plan: %v", err)
+		}
+		if id == "packages" && (err == nil || !strings.Contains(err.Error(), "apt-get check is fatal")) {
+			t.Fatalf("APT plan without apt-get: %v", err)
+		}
+	}
 }
