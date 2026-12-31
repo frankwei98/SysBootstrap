@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -32,6 +33,8 @@ var sudoersDir = "/etc/sudoers.d"
 var linuxUsernameRegex = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 var inspectUserStateFn = inspectUserState
 var loginShellAvailableFn = system.CommandExists
+var userSudoCommandExistsFn = system.CommandExists
+var lookupSudoGroupFn = user.LookupGroup
 
 type userDesiredState struct {
 	Username             string
@@ -87,12 +90,6 @@ func (m *UserModule) Plan(ctx context.Context, sys *system.Context, cfg *types.C
 	if !ValidateLinuxUsername(cfg.NewUsername) {
 		return nil, fmt.Errorf("invalid username %q: use 1-32 lowercase letters, digits, hyphens, or underscores, starting with a letter", cfg.NewUsername)
 	}
-	if cfg.UserAddKey {
-		if err := preflightAuthorizedKeysForUser(cfg.NewUsername); err != nil {
-			return nil, err
-		}
-	}
-
 	state, err := inspectUserStateFn(cfg.NewUsername)
 	if err != nil {
 		return nil, err
@@ -178,6 +175,12 @@ func (m *UserModule) Run(ctx context.Context, sys *system.Context, cfg *types.Co
 		return fmt.Errorf("login shell %s is unavailable; install %s before configuring user %s", shell, shellCommand, username)
 	}
 
+	if cfg.UserAddSudo {
+		if err := preflightUserSudo(cfg.UserPasswordlessSudo); err != nil {
+			return err
+		}
+	}
+
 	if userExists(username) {
 		log.Warnf("User %s already exists — applying supplemental updates only", username)
 		return m.supplementUser(ctx, username, cfg, log)
@@ -208,6 +211,32 @@ func (m *UserModule) Run(ctx context.Context, sys *system.Context, cfg *types.Co
 		return err
 	}
 
+	return nil
+}
+
+func preflightUserSudo(passwordless bool) error {
+	if !userSudoCommandExistsFn("sudo") {
+		return fmt.Errorf("sudo access was requested but sudo is unavailable; install sudo before configuring the account")
+	}
+	if _, err := lookupSudoGroupFn("sudo"); err != nil {
+		return fmt.Errorf("cannot grant sudo access without the sudo group: %w", err)
+	}
+	if !passwordless {
+		return nil
+	}
+	if !userSudoCommandExistsFn("visudo") {
+		return fmt.Errorf("visudo is required to install a passwordless sudo rule")
+	}
+	if err := system.RejectSymlinkPath(sudoersDir); err != nil {
+		return fmt.Errorf("unsafe sudoers directory: %w", err)
+	}
+	info, err := os.Stat(sudoersDir)
+	if err != nil {
+		return fmt.Errorf("cannot use sudoers directory %s: %w", sudoersDir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("sudoers path %s is not a directory", sudoersDir)
+	}
 	return nil
 }
 
