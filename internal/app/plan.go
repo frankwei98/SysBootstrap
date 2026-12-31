@@ -153,7 +153,7 @@ func GeneratePlan(ctx context.Context, sys *system.Context, cfg *types.Config, r
 			}
 		}
 
-		if m.ID() == "user" && cfg.NewUsername == "" && len(mp.Steps) == 0 {
+		if m.ID() == "user" && (cfg == nil || cfg.NewUsername == "") && len(mp.Steps) == 0 {
 			mp.Status = "not_configured"
 			mp.CheckMessage = "No username configured yet"
 			mp.Warning = ""

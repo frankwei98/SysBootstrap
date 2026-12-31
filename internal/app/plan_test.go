@@ -550,3 +550,15 @@ func TestGeneratePlanRequiresAptOnlyForAptSteps(t *testing.T) {
 		}
 	}
 }
+
+func TestGenerateUserPlanAcceptsNilConfiguration(t *testing.T) {
+	registry := modules.NewRegistry()
+	registry.Register(modules.NewUserModule())
+	plan, err := GeneratePlan(context.Background(), &system.Context{}, nil, registry, []string{"user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Modules) != 1 || plan.Modules[0].Status != "not_configured" {
+		t.Fatalf("modules = %+v, want user awaiting input", plan.Modules)
+	}
+}
