@@ -122,28 +122,24 @@ func (m *NodeModule) Run(ctx context.Context, sys *system.Context, cfg *types.Co
 	} else {
 		log.Infof("Installing nvm %s...", nvmVersion)
 		downloadURL := fmt.Sprintf("https://raw.githubusercontent.com/nvm-sh/nvm/%s/install.sh", nvmVersion)
-		tmpFile, err := os.CreateTemp("", "sys-bootstrap-nvm-*.sh")
+		tmpDir, err := nodeDownloadDir("sys-bootstrap-nvm-*")
 		if err != nil {
-			return fmt.Errorf("failed to create temp file for nvm install script: %w", err)
+			return fmt.Errorf("failed to create temporary directory for nvm: %w", err)
 		}
-		tmpPath := tmpFile.Name()
-		tmpFile.Close()
-		defer os.Remove(tmpPath)
-
-		if res, err := system.RunWithContext(ctx, "curl", "-fsSL", "-o", tmpPath, downloadURL); err != nil || res.ExitCode != 0 {
-			return formatCommandErrorForContext(ctx, "failed to download nvm install script", res, err)
-		}
-		if err := ctx.Err(); err != nil {
+		defer os.RemoveAll(tmpDir)
+		tmpPath := filepath.Join(tmpDir, "install.sh")
+		if err := downloadNodeAsset(ctx, "failed to download nvm install script", tmpPath, downloadURL); err != nil {
 			return err
 		}
 		if err := verifyFileSHA256(tmpPath, nvmInstallSHA256); err != nil {
 			return fmt.Errorf("nvm install script verification failed: %w", err)
 		}
-		if err := os.Chmod(tmpPath, 0o644); err != nil {
-			return fmt.Errorf("failed to make nvm install script readable: %w", err)
+		script, err := os.Open(tmpPath)
+		if err != nil {
+			return fmt.Errorf("open verified nvm install script: %w", err)
 		}
-		cmd := fmt.Sprintf("bash %s", shellQuote(tmpPath))
-		if res, err := system.RunAsUserWithInputContext(ctx, sys, "", "bash", "-c", cmd); err != nil || res.ExitCode != 0 {
+		defer script.Close()
+		if res, err := system.RunAsUserWithReaderContext(ctx, sys, script, "bash", "-s"); err != nil || res == nil || res.ExitCode != 0 {
 			return formatCommandErrorForContext(ctx, "nvm installation failed", res, err)
 		}
 		log.Success("nvm installed")
@@ -337,146 +333,87 @@ func installBunContext(ctx context.Context, sys *system.Context, log *logging.Lo
 		return err
 	}
 
-	downloadURL := fmt.Sprintf("https://github.com/oven-sh/bun/releases/download/bun-%s/%s", bunVersion, assetName)
-	tmpDir, err := os.MkdirTemp("", "sys-bootstrap-bun-*")
+	binPath := filepath.Join(home, ".bun", "bin", "bun")
+	if err := system.RejectSymlinkPathBelow(home, binPath); err != nil {
+		return fmt.Errorf("refusing unsafe bun path: %w", err)
+	}
+	tmpDir, err := nodeDownloadDir("sys-bootstrap-bun-*")
 	if err != nil {
-		return fmt.Errorf("failed to create temp dir: %w", err)
+		return fmt.Errorf("failed to create temporary directory for bun: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
 
-	zipPath := filepath.Join(tmpDir, assetName)
 	log.Infof("Downloading bun %s...", bunVersion)
-	if res, err := system.RunWithContext(ctx, "curl", "-fsSL", "-o", zipPath, downloadURL); err != nil || res.ExitCode != 0 {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		// If x64 download fails, try baseline as fallback
-		if normalizedArch == "amd64" && assetName != "bun-linux-x64-baseline.zip" {
-			log.Warn("x64 bun download failed, trying baseline variant...")
-			assetName = "bun-linux-x64-baseline.zip"
-			checksum = bunLinuxX64BaselineSHA256
-			downloadURL = fmt.Sprintf("https://github.com/oven-sh/bun/releases/download/bun-%s/%s", bunVersion, assetName)
-			zipPath = filepath.Join(tmpDir, assetName)
-			if res2, err2 := system.RunWithContext(ctx, "curl", "-fsSL", "-o", zipPath, downloadURL); err2 != nil || res2.ExitCode != 0 {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return ctxErr
-				}
-				return fmt.Errorf("failed to download bun from GitHub releases")
-			}
-		} else {
-			return fmt.Errorf("failed to download bun from GitHub releases")
-		}
+	retryBaseline, err := installBunAsset(ctx, sys, tmpDir, binPath, assetName, checksum)
+	if retryBaseline && normalizedArch == "amd64" && assetName != "bun-linux-x64-baseline.zip" && ctx.Err() == nil {
+		log.Warnf("Trying bun baseline variant: %v", err)
+		_, err = installBunAsset(ctx, sys, tmpDir, binPath, "bun-linux-x64-baseline.zip", bunLinuxX64BaselineSHA256)
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+	return err
+}
 
-	// Verify checksum
-	if err := verifyFileSHA256(zipPath, checksum); err != nil {
-		return fmt.Errorf("bun checksum verification failed: %w", err)
-	}
-	log.Info("bun checksum verified")
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	// Extract zip using Go's native archive/zip (no unzip dependency)
-	bunDir := filepath.Join(home, ".bun")
-	bunBinDir := filepath.Join(home, ".bun", "bin")
-	if err := rejectSymlinkPaths(bunDir, bunBinDir); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(bunBinDir, 0o755); err != nil {
-		return fmt.Errorf("failed to create bun bin directory: %w", err)
-	}
-
-	destPath := filepath.Join(bunBinDir, "bun")
-	if err := extractBunFromZip(zipPath, destPath); err != nil {
-		return fmt.Errorf("failed to extract bun binary: %w", err)
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := verifyBunBinaryContext(ctx, sys, destPath); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		if normalizedArch == "amd64" && assetName != "bun-linux-x64-baseline.zip" {
-			log.Warnf("bun failed to run after install, trying baseline variant: %v", err)
-			assetName = "bun-linux-x64-baseline.zip"
-			checksum = bunLinuxX64BaselineSHA256
-			downloadURL = fmt.Sprintf("https://github.com/oven-sh/bun/releases/download/bun-%s/%s", bunVersion, assetName)
-			zipPath = filepath.Join(tmpDir, assetName)
-			if res, err := system.RunWithContext(ctx, "curl", "-fsSL", "-o", zipPath, downloadURL); err != nil || res.ExitCode != 0 {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return ctxErr
-				}
-				return fmt.Errorf("failed to download bun baseline from GitHub releases")
-			}
-			if err := verifyFileSHA256(zipPath, checksum); err != nil {
-				return fmt.Errorf("bun baseline checksum verification failed: %w", err)
-			}
-			if err := extractBunFromZip(zipPath, destPath); err != nil {
-				return fmt.Errorf("failed to extract bun baseline binary: %w", err)
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := verifyBunBinaryContext(ctx, sys, destPath); err != nil {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return ctxErr
-				}
-				return fmt.Errorf("bun baseline verification failed: %w", err)
-			}
-		} else {
-			return fmt.Errorf("bun verification failed: %w", err)
-		}
-	}
-
-	// Chown to target user when running as root
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+func nodeDownloadDir(pattern string) (string, error) {
 	if os.Geteuid() == 0 {
-		username := system.TargetUsername(sys)
-		if username != "" && username != "root" {
-			targetUser := system.TargetUser(sys)
-			owner := username
-			if targetUser != nil && targetUser.Uid != "" {
-				owner = targetUser.Uid
-				if targetUser.Gid != "" {
-					owner = fmt.Sprintf("%s:%s", targetUser.Uid, targetUser.Gid)
-				}
-			}
-			if res, err := system.RunWithContext(ctx, "chown", "-R", owner, bunDir); err != nil || res.ExitCode != 0 {
-				return formatCommandErrorForContext(ctx, "failed to chown bun directory", res, err)
-			}
-		}
+		// Use the system temporary directory for privileged artifacts even if
+		// the invoking user controls TMPDIR.
+		return os.MkdirTemp("/tmp", pattern)
 	}
-
-	return nil
+	return os.MkdirTemp("", pattern)
 }
 
-func verifyBunBinary(sys *system.Context, path string) error {
-	return verifyBunBinaryContext(context.Background(), sys, path)
+func downloadNodeAsset(ctx context.Context, action, path, url string) error {
+	res, err := system.RunWithContext(ctx, "curl", "-fsSL", "--connect-timeout", "10",
+		"--max-time", "90", "--retry", "2", "--retry-max-time", "90", "-o", path, url)
+	if err != nil || res == nil || res.ExitCode != 0 {
+		return formatCommandErrorForContext(ctx, action, res, err)
+	}
+	return ctx.Err()
 }
 
-func verifyBunBinaryContext(ctx context.Context, sys *system.Context, path string) error {
-	res, err := system.RunAsUserWithInputContext(ctx, sys, "", path, "--version")
+func installBunAsset(ctx context.Context, sys *system.Context, tmpDir, binPath, assetName, checksum string) (retryBaseline bool, err error) {
+	url := fmt.Sprintf("https://github.com/oven-sh/bun/releases/download/bun-%s/%s", bunVersion, assetName)
+	zipPath := filepath.Join(tmpDir, assetName)
+	if err := downloadNodeAsset(ctx, "failed to download bun", zipPath, url); err != nil {
+		return true, err
+	}
+	if err := verifyFileSHA256(zipPath, checksum); err != nil {
+		return false, fmt.Errorf("bun checksum verification failed: %w", err)
+	}
+	tmpBun := filepath.Join(tmpDir, "bun")
+	if err := extractBunFromZip(zipPath, tmpBun); err != nil {
+		return false, fmt.Errorf("failed to extract bun binary: %w", err)
+	}
+	binary, err := os.Open(tmpBun)
 	if err != nil {
-		return err
+		return false, fmt.Errorf("open verified bun binary: %w", err)
 	}
-	if res.ExitCode != 0 {
-		output := strings.TrimSpace(res.Stderr)
-		if output == "" {
-			output = strings.TrimSpace(res.Stdout)
-		}
-		if output == "" {
-			output = fmt.Sprintf("exited with code %d", res.ExitCode)
-		}
-		return fmt.Errorf("%s", output)
+	defer binary.Close()
+
+	return installVerifiedBun(ctx, sys, binary, binPath)
+}
+
+func installVerifiedBun(ctx context.Context, sys *system.Context, binary *os.File, binPath string) (retryBaseline bool, err error) {
+	// Stream the verified bytes into a sibling file as the target user. A
+	// failed verification leaves an existing bun installation untouched.
+	const script = `set -eu
+dir=$1
+target=$2
+mkdir -p -- "$dir"
+if [ -L "$target" ] || [ -d "$target" ]; then
+    printf 'Refusing unsafe bun destination: %s\n' "$target" >&2
+    exit 1
+fi
+staged=$(mktemp "$dir/.bun.XXXXXX")
+trap 'rm -f -- "$staged"' EXIT
+cat > "$staged"
+chmod 0755 "$staged"
+"$staged" --version || exit 78
+mv -fT -- "$staged" "$target"`
+	res, err := system.RunAsUserWithReaderContext(ctx, sys, binary, "bash", "-c", script, "bun-install", filepath.Dir(binPath), binPath)
+	if err != nil || res == nil || res.ExitCode != 0 {
+		return res != nil && res.ExitCode == 78, formatCommandErrorForContext(ctx, "failed to install verified bun binary", res, err)
 	}
-	return nil
+	return false, nil
 }
 
 // extractBunFromZip extracts the bun binary from a zip archive to destPath.

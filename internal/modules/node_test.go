@@ -854,26 +854,62 @@ func TestShellQuoteSpecialChars(t *testing.T) {
 }
 
 func TestEnsurePnpmUserDirsRejectsSymlink(t *testing.T) {
-	home := t.TempDir()
+	for _, relative := range []string{
+		".local",
+		".local/share",
+		".local/share/pnpm",
+		".local/share/pnpm/bin",
+		".config",
+		".config/pnpm",
+	} {
+		t.Run(relative, func(t *testing.T) {
+			home := t.TempDir()
+			target := t.TempDir()
+			path := filepath.Join(home, relative)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, path); err != nil {
+				t.Fatal(err)
+			}
 
-	// Create a symlink at ~/.local pointing somewhere else
-	target := t.TempDir()
-	if err := os.Symlink(target, filepath.Join(home, ".local")); err != nil {
-		t.Fatalf("creating symlink: %v", err)
+			sys := &system.Context{CurrentUser: &user.User{Username: "testuser", HomeDir: home}}
+			err := ensurePnpmUserDirs(sys)
+			if err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Errorf("ensurePnpmUserDirs failed to reject %s: %v", relative, err)
+			}
+		})
 	}
+}
 
-	sys := &system.Context{
-		CurrentUser: &user.User{
-			Username: "testuser",
-			HomeDir:  home,
-		},
+func TestInstallVerifiedBunKeepsExistingBinaryOnVerificationFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bin", "bun")
+	if err := os.Mkdir(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
 	}
+	if err := os.WriteFile(path, []byte("existing binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binaryPath := filepath.Join(t.TempDir(), "broken-bun")
+	if err := os.WriteFile(binaryPath, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binary, err := os.Open(binaryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer binary.Close()
 
-	err := ensurePnpmUserDirs(sys)
-	if err == nil {
-		t.Fatal("expected error when ~/.local is a symlink, got nil")
+	fallback, err := installVerifiedBun(context.Background(), nil, binary, path)
+	if !fallback || err == nil {
+		t.Fatalf("installVerifiedBun = %v, %v, want a failed binary verification", fallback, err)
 	}
-	if !strings.Contains(err.Error(), "symlink") {
-		t.Errorf("error should mention symlink, got: %v", err)
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != "existing binary" {
+		t.Fatalf("existing bun = %q, %v", got, err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("staging files remain: %v, %v", entries, err)
 	}
 }
