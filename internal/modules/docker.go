@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/frankwei98/sys-bootstrap/internal/logging"
@@ -15,6 +17,10 @@ import (
 )
 
 type DockerModule struct{}
+
+const dockerRepoKeyFingerprint = "9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
+
+var dockerRepoCodename = regexp.MustCompile(`^[a-z0-9][a-z0-9+.-]*$`)
 
 var dockerRepoPathsFn = dockerRepoPaths
 var dockerInstalledFn = func() bool { return system.CommandExists("docker") }
@@ -49,6 +55,9 @@ func (m *DockerModule) Check(ctx context.Context, sys *system.Context, cfg *type
 }
 
 func (m *DockerModule) Plan(ctx context.Context, sys *system.Context, cfg *types.Config) ([]types.Step, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	hasDocker := dockerInstalledFn()
 	hasCompose := dockerComposePluginInstalledFn()
 	repoReady := dockerRepoConfiguredFn(sys)
@@ -57,9 +66,20 @@ func (m *DockerModule) Plan(ctx context.Context, sys *system.Context, cfg *types
 		if _, err := dockerRepoArch(sys); err != nil {
 			return nil, err
 		}
+		if _, _, err := dockerRepoInfo(sys); err != nil {
+			return nil, err
+		}
+	}
+	targetUser := dockerTargetUsername(sys, cfg)
+	// The user module precedes Docker when both are selected. Its configured
+	// account may not exist at plan time; Run still validates it before use.
+	if cfg == nil || targetUser == "" || targetUser != cfg.NewUsername || !ValidateLinuxUsername(targetUser) {
+		if err := ValidateDockerTargetUser(targetUser); err != nil {
+			return nil, err
+		}
 	}
 	serviceEnabled := dockerServiceEnabledFn()
-	groupReady, targetUser := dockerGroupSatisfiedWithConfigFn(sys, cfg)
+	groupReady, _ := dockerGroupSatisfiedWithConfigFn(sys, cfg)
 
 	var steps []types.Step
 	if needsRepo {
@@ -82,6 +102,9 @@ func (m *DockerModule) Plan(ctx context.Context, sys *system.Context, cfg *types
 }
 
 func (m *DockerModule) Run(ctx context.Context, sys *system.Context, cfg *types.Config, log *logging.Logger) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	targetUser := dockerTargetUsername(sys, cfg)
 	if err := ValidateDockerTargetUser(targetUser); err != nil {
 		return err
@@ -124,8 +147,8 @@ func (m *DockerModule) Run(ctx context.Context, sys *system.Context, cfg *types.
 
 	if !dockerServiceEnabledFn() {
 		log.Info("Enabling Docker service...")
-		if res, err := system.Run("systemctl", "enable", "--now", "docker"); err != nil || res.ExitCode != 0 {
-			return system.FormatCommandError("failed to enable Docker service", res, err)
+		if res, err := dockerRunWithContextFn(ctx, "systemctl", "enable", "--now", "docker"); err != nil || res == nil || res.ExitCode != 0 {
+			return formatCommandErrorForContext(ctx, "failed to enable Docker service", res, err)
 		}
 		log.Success("Docker service enabled")
 	} else {
@@ -135,8 +158,8 @@ func (m *DockerModule) Run(ctx context.Context, sys *system.Context, cfg *types.
 	groupReady, _ := dockerGroupSatisfiedWithConfigFn(sys, cfg)
 	if !groupReady {
 		log.Infof("Adding %s to docker group...", targetUser)
-		if res, err := system.Run("usermod", "-aG", "docker", targetUser); err != nil || res.ExitCode != 0 {
-			return system.FormatCommandError(fmt.Sprintf("failed to add %s to docker group", targetUser), res, err)
+		if res, err := dockerRunWithContextFn(ctx, "usermod", "-aG", "docker", targetUser); err != nil || res == nil || res.ExitCode != 0 {
+			return formatCommandErrorForContext(ctx, fmt.Sprintf("failed to add %s to docker group", targetUser), res, err)
 		}
 		log.Successf("%s added to docker group", targetUser)
 		log.Warnf("Re-login or run 'newgrp docker' for %s to use Docker without sudo.", targetUser)
@@ -325,29 +348,87 @@ func ensureDockerRepo(ctx context.Context, sys *system.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(keyPath), 0o755); err != nil {
-		return fmt.Errorf("failed to create Docker keyring directory: %w", err)
+	if dockerRepoConfigured(sys) {
+		return nil
 	}
-	if !dockerRepoConfigured(sys) {
-		if res, err := dockerRunAptFn(ctx, "update", "-y"); err != nil || res == nil || res.ExitCode != 0 {
-			return system.FormatCommandError("apt-get update before Docker repo setup failed", res, err)
+	for _, path := range []string{keyPath, repoPath} {
+		if err := system.RejectSymlinkPath(path); err != nil {
+			return fmt.Errorf("refusing unsafe Docker repository path: %w", err)
 		}
-		if res, err := dockerRunAptFn(ctx, "install", "-y", "ca-certificates", "curl"); err != nil || res == nil || res.ExitCode != 0 {
-			return system.FormatCommandError("failed to install Docker repo prerequisites", res, err)
+	}
+	if res, err := dockerRunAptFn(ctx, "update", "-y"); err != nil || res == nil || res.ExitCode != 0 {
+		return formatCommandErrorForContext(ctx, "apt-get update before Docker repo setup failed", res, err)
+	}
+	if res, err := dockerRunAptFn(ctx, "install", "-y", "ca-certificates", "curl", "gnupg"); err != nil || res == nil || res.ExitCode != 0 {
+		return formatCommandErrorForContext(ctx, "failed to install Docker repo prerequisites", res, err)
+	}
+	tmpDir, err := os.MkdirTemp("/tmp", "sys-bootstrap-docker-*")
+	if err != nil {
+		return fmt.Errorf("create Docker repository staging directory: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	repoURL := "https://download.docker.com/linux/" + repoOS
+	keyFile := filepath.Join(tmpDir, "docker.asc")
+	res, err := dockerRunWithContextFn(ctx, "curl", "-fsSL", "--connect-timeout", "10",
+		"--max-time", "30", "--retry", "2", "--retry-max-time", "60", "-o", keyFile, repoURL+"/gpg")
+	if err != nil || res == nil || res.ExitCode != 0 {
+		return formatCommandErrorForContext(ctx, "download Docker repository signing key", res, err)
+	}
+	res, err = dockerRunWithContextFn(ctx, "gpg", "--batch", "--no-options", "--homedir", tmpDir,
+		"--with-colons", "--with-fingerprint", "--show-keys", "--", keyFile)
+	if err != nil || res == nil || res.ExitCode != 0 {
+		return formatCommandErrorForContext(ctx, "inspect Docker repository signing key", res, err)
+	}
+	if err := verifyDockerRepoKeyFingerprint(res.Stdout); err != nil {
+		return err
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	key, _, err := system.OpenExistingFileNoFollow(keyFile)
+	if err != nil {
+		return fmt.Errorf("open verified Docker signing key: %w", err)
+	}
+	defer key.Close()
+	for _, path := range []string{keyPath, repoPath} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return fmt.Errorf("create Docker repository directory: %w", err)
 		}
-		script := fmt.Sprintf(`set -e
-install -m 0755 -d %s
-tmp_key=$(mktemp "${TMPDIR:-/tmp}/sys-bootstrap-docker.XXXXXX")
-trap 'rm -f "$tmp_key"' EXIT
-curl -fsSL https://download.docker.com/linux/%s/gpg -o "$tmp_key"
-install -m 0644 "$tmp_key" %s
-cat > %s <<'EOF'
-deb [arch=%s signed-by=%s] https://download.docker.com/linux/%s %s stable
-EOF
-	`, shellQuote(filepath.Dir(keyPath)), repoOS, shellQuote(keyPath), shellQuote(repoPath), repoArch, keyPath, repoOS, codename)
-		if res, err := dockerRunWithContextFn(ctx, "bash", "-lc", script); err != nil || res.ExitCode != 0 {
-			return system.FormatCommandError("failed to configure Docker apt repository", res, err)
+	}
+	if err := system.WriteReaderAtomically(keyPath, key, 0o644); err != nil {
+		return fmt.Errorf("install Docker signing key: %w", err)
+	}
+	source := fmt.Sprintf("deb [arch=%s signed-by=%s] %s %s stable\n", repoArch, keyPath, repoURL, codename)
+	if err := system.WriteFileAtomically(repoPath, []byte(source), 0o644); err != nil {
+		return fmt.Errorf("install Docker repository source: %w", err)
+	}
+	return nil
+}
+
+func verifyDockerRepoKeyFingerprint(output string) error {
+	var fingerprint string
+	primaryPending := false
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Split(line, ":")
+		switch fields[0] {
+		case "pub":
+			if primaryPending || fingerprint != "" {
+				return fmt.Errorf("Docker repository signing key contains multiple primary keys")
+			}
+			primaryPending = true
+		case "sec", "ssb":
+			return fmt.Errorf("Docker repository signing key contains unexpected secret key data")
+		case "fpr":
+			if primaryPending && len(fields) > 9 {
+				fingerprint = fields[9]
+				primaryPending = false
+			}
 		}
+	}
+	if fingerprint != dockerRepoKeyFingerprint {
+		return fmt.Errorf("unexpected Docker repository signing key fingerprint %q (expected %s)", fingerprint, dockerRepoKeyFingerprint)
 	}
 	return nil
 }
@@ -356,22 +437,23 @@ func dockerRepoPaths(sys *system.Context) (keyPath, repoPath string) {
 	return "/etc/apt/keyrings/docker.asc", "/etc/apt/sources.list.d/docker.list"
 }
 
-// dockerRepoInfo rejects unknown distributions and missing codenames rather
-// than silently adding a Debian Bookworm repository to an Ubuntu or derivative
-// host. Docker's repository layout is distribution-specific.
+// Docker publishes Ubuntu repositories by their upstream codename. Ubuntu
+// derivatives may explicitly identify that suite with UBUNTU_CODENAME.
 func dockerRepoInfo(sys *system.Context) (repoOS, codename string, err error) {
 	if sys == nil {
 		return "", "", fmt.Errorf("cannot determine Docker repository distribution")
 	}
-	switch sys.OSID {
-	case "debian", "ubuntu":
-		repoOS = sys.OSID
+	switch {
+	case sys.OSID == "debian" || sys.OSID == "ubuntu":
+		repoOS, codename = sys.OSID, sys.OSCodename
+	case slices.Contains(sys.OSIDLike, "ubuntu") && sys.UbuntuCodename != "":
+		repoOS, codename = "ubuntu", sys.UbuntuCodename
 	default:
 		return "", "", fmt.Errorf("Docker's official apt repository is not automatically configured for %q; configure a supported repository manually", sys.OSID)
 	}
-	codename = strings.TrimSpace(sys.OSCodename)
-	if codename == "" {
-		return "", "", fmt.Errorf("cannot determine %s codename for Docker repository; refusing to guess", repoOS)
+	codename = strings.TrimSpace(codename)
+	if !dockerRepoCodename.MatchString(codename) {
+		return "", "", fmt.Errorf("cannot determine a valid %s codename for Docker repository: %q", repoOS, codename)
 	}
 	return repoOS, codename, nil
 }

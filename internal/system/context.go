@@ -18,9 +18,11 @@ import (
 // Context holds runtime information about the current system.
 type Context struct {
 	OSID           string
+	OSIDLike       []string
 	OSVersion      string
 	OSVersionMajor int
 	OSCodename     string
+	UbuntuCodename string
 	Arch           string
 	IsRoot         bool
 	CurrentUser    *user.User
@@ -128,8 +130,10 @@ func (ctx *Context) detectOS() error {
 	}
 
 	ctx.OSID = fields["ID"]
+	ctx.OSIDLike = strings.Fields(fields["ID_LIKE"])
 	ctx.OSVersion = fields["VERSION_ID"]
 	ctx.OSCodename = fields["VERSION_CODENAME"]
+	ctx.UbuntuCodename = fields["UBUNTU_CODENAME"]
 
 	if ctx.OSVersion == "" {
 		ctx.OSVersion = "unknown"
