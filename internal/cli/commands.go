@@ -838,6 +838,9 @@ func aptMirrorForm(cfg *types.Config) (string, error) {
 
 // ConfigCmd handles the `config` command.
 func ConfigCmd(args []string) error {
+	if len(args) != 0 && (len(args) != 2 || (args[0] != "language" && args[0] != "apt-mirror")) {
+		return fmt.Errorf("%s\n%s", i18n.T("config_lang_usage"), i18n.T("config_mirror_usage"))
+	}
 	st, err := settings.Load()
 	if err != nil {
 		return err
