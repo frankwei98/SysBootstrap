@@ -753,6 +753,64 @@ test_run_with_tty_preserves_sigint_default() {
     fi
 }
 
+test_run_with_tty_forwards_term_and_cleans() {
+    TEST_NAME="run_with_tty: TERM reaches the child and cleans the download directory"
+    reset_state
+    if ! command -v python3 >/dev/null 2>&1 \
+        || ! /usr/bin/env --default-signal=INT,QUIT /bin/true 2>/dev/null; then
+        return
+    fi
+    local script_dir
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if python3 - "${script_dir}/install.sh" <<'PYTHON'
+import os
+import signal
+import subprocess
+import sys
+import time
+
+child = """
+import signal
+import sys
+
+def stop(*_):
+    print('CHILD_STOPPED', flush=True)
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, stop)
+print('CHILD_READY', flush=True)
+while True:
+    signal.pause()
+"""
+with subprocess.Popen(
+    ["bash", "-c", 'source "$1"; init_download_paths; echo "$DOWNLOAD_DIR"; run_with_tty python3 -c "$2"', "_", sys.argv[1], child],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+) as proc:
+    stage = proc.stdout.readline().strip()
+    ready = proc.stdout.readline().strip()
+    try:
+        assert ready == "CHILD_READY", (stage, ready, proc.poll())
+        # Let the launcher settle into wait after the child signals readiness.
+        time.sleep(0.05)
+        proc.send_signal(signal.SIGTERM)
+        output, stderr = proc.communicate(timeout=5)
+        assert proc.returncode == 143, (proc.returncode, output, stderr)
+        assert "CHILD_STOPPED" in output, (output, stderr)
+        assert stage and not os.path.exists(stage), stage
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+PYTHON
+    then
+        PASS=$((PASS + 1))
+    else
+        echo "FAIL: $TEST_NAME"
+        FAIL=$((FAIL + 1))
+    fi
+}
+
 echo "Running install.sh tests..."
 echo ""
 
@@ -781,6 +839,7 @@ test_no_test_euid_in_production
 test_resolve_version_uses_only_github_metadata
 test_china_download_falls_back_to_github
 test_run_with_tty_preserves_sigint_default
+test_run_with_tty_forwards_term_and_cleans
 
 echo ""
 echo "Results: $PASS passed, $FAIL failed"
