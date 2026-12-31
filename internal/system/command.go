@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/user"
@@ -45,7 +46,10 @@ func FormatCommandError(action string, res *Result, err error) error {
 		parts = append(parts, summary)
 	}
 	if err != nil {
-		parts = append(parts, err.Error())
+		if len(parts) == 0 {
+			return fmt.Errorf("%s: %w", action, err)
+		}
+		return fmt.Errorf("%s: %s — %w", action, strings.Join(parts, " — "), err)
 	}
 
 	if len(parts) == 0 {
@@ -98,53 +102,7 @@ func Run(name string, args ...string) (*Result, error) {
 // The entire process group is killed on cancellation, and the context error
 // is preserved for the caller to distinguish cancellation from normal failure.
 func RunWithContext(ctx context.Context, name string, args ...string) (*Result, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	cmd := exec.Command(name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("failed to start %s: %w", name, err)
-	}
-
-	// Cancellation handler: kill the entire process group
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			if cmd.Process != nil {
-				// Negative PID kills the process group
-				syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			}
-		case <-done:
-		}
-	}()
-
-	err := cmd.Wait()
-	close(done)
-
-	result := &Result{
-		Stdout: stdout.String(),
-		Stderr: stderr.String(),
-	}
-
-	if err != nil {
-		// Prefer context error for cancellation; original error is wrapped
-		if ctx.Err() != nil {
-			return result, fmt.Errorf("%s cancelled: %w", name, ctx.Err())
-		}
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			result.ExitCode = exitErr.ExitCode()
-		} else {
-			return result, fmt.Errorf("failed to run %s: %w", name, err)
-		}
-	}
-
-	return result, nil
+	return runWithReader(ctx, nil, name, args...)
 }
 
 // RunWithInput executes a command with stdin input.
@@ -154,63 +112,57 @@ func RunWithInput(input string, name string, args ...string) (*Result, error) {
 
 // RunWithInputContext executes a command with stdin input and context cancellation.
 func RunWithInputContext(ctx context.Context, input string, name string, args ...string) (*Result, error) {
+	return runWithReader(ctx, strings.NewReader(input), name, args...)
+}
+
+func runWithReader(ctx context.Context, input io.Reader, name string, args ...string) (*Result, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	cmd := exec.Command(name, args...)
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Stdin = strings.NewReader(input)
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	cmd.Stdin = input
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("failed to start %s: %w", name, err)
 	}
-
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			if cmd.Process != nil {
-				syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			}
-		case <-done:
-		}
-	}()
-
 	err := cmd.Wait()
-	close(done)
-
-	result := &Result{
-		Stdout: stdout.String(),
-		Stderr: stderr.String(),
-	}
-
+	result := &Result{Stdout: stdout.String(), Stderr: stderr.String()}
 	if err != nil {
 		if ctx.Err() != nil {
 			return result, fmt.Errorf("%s cancelled: %w", name, ctx.Err())
 		}
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			result.ExitCode = exitErr.ExitCode()
-		} else {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
 			return result, fmt.Errorf("failed to run %s: %w", name, err)
 		}
+		result.ExitCode = exitErr.ExitCode()
 	}
-
 	return result, nil
 }
 
-// RunAsUserWithInputContext executes a command as the invoking non-root user
-// when the process is running as root via sudo. Otherwise it runs directly.
+// RunAsUserWithInputContext executes a command with stdin as the invoking user.
 func RunAsUserWithInputContext(ctx context.Context, sys *Context, input string, name string, args ...string) (*Result, error) {
-	if sys == nil || sys.InvokingUser == nil {
-		return RunWithInputContext(ctx, input, name, args...)
-	}
+	return RunAsUserWithReaderContext(ctx, sys, strings.NewReader(input), name, args...)
+}
 
-	sudoArgs := []string{"-H", "-u", sys.InvokingUser.Username, "env", "HOME=" + sys.InvokingUser.HomeDir, name}
-	sudoArgs = append(sudoArgs, args...)
-	return RunWithInputContext(ctx, input, "sudo", sudoArgs...)
+// RunAsUserWithReaderContext streams stdin to a command as the invoking user.
+func RunAsUserWithReaderContext(ctx context.Context, sys *Context, input io.Reader, name string, args ...string) (*Result, error) {
+	if sys == nil || sys.InvokingUser == nil {
+		return runWithReader(ctx, input, name, args...)
+	}
+	target := sys.InvokingUser
+	sudoArgs := []string{"-n", "-H", "-u", target.Username, "--", "/usr/bin/env", "HOME=" + target.HomeDir, name}
+	return runWithReader(ctx, input, "/usr/bin/sudo", append(sudoArgs, args...)...)
 }
 
 // RunAsUserWithInput executes a command as the invoking non-root user when needed.
@@ -309,22 +261,28 @@ func NvmDirForContext(sys *Context) string {
 // NvmShellScript wraps a script body with nvm.sh sourcing so that
 // node/pnpm/bun installed via nvm are available on PATH.
 func NvmShellScript(script string) string {
-	return fmt.Sprintf(`export NVM_DIR="%s"
+	return nvmShellScriptForDir(NvmDir(), script)
+}
+
+func nvmShellScriptForDir(nvmDir, script string) string {
+	return fmt.Sprintf(`export NVM_DIR=%s
 export PNPM_HOME="${PNPM_HOME:-$HOME/.local/share/pnpm}"
 export BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
 export PATH="$PNPM_HOME:$PNPM_HOME/bin:$BUN_INSTALL/bin:$PATH"
 [ -s "$NVM_DIR/nvm.sh" ] && source "$NVM_DIR/nvm.sh"
-%s`, NvmDir(), script)
+%s`, shellQuote(nvmDir), script)
 }
 
 // NvmShellScriptForContext wraps a script with nvm paths for the user-level target.
 func NvmShellScriptForContext(sys *Context, script string) string {
-	return fmt.Sprintf(`export NVM_DIR="%s"
-export PNPM_HOME="${PNPM_HOME:-$HOME/.local/share/pnpm}"
-export BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
-export PATH="$PNPM_HOME:$PNPM_HOME/bin:$BUN_INSTALL/bin:$PATH"
-[ -s "$NVM_DIR/nvm.sh" ] && source "$NVM_DIR/nvm.sh"
-%s`, NvmDirForContext(sys), script)
+	if sys != nil && sys.InvokingUser != nil {
+		targetHome := TargetHomeDir(sys)
+		env := fmt.Sprintf("export PNPM_HOME=%s BUN_INSTALL=%s\n",
+			shellQuote(filepath.Join(targetHome, ".local/share/pnpm")),
+			shellQuote(filepath.Join(targetHome, ".bun")))
+		return env + nvmShellScriptForDir(NvmDirForContext(sys), script)
+	}
+	return nvmShellScriptForDir(NvmDirForContext(sys), script)
 }
 
 // NvmShellScriptForContextInHome wraps a script with nvm paths and executes it
@@ -346,6 +304,7 @@ func NvmShellScriptForHome(home, script string) string {
 		return NvmShellScript(script)
 	}
 	return fmt.Sprintf(`export HOME=%s
+cd -- "$HOME" || exit
 export NVM_DIR=%s
 export PNPM_HOME="$HOME/.local/share/pnpm"
 export BUN_INSTALL="$HOME/.bun"
@@ -370,15 +329,16 @@ func RunInNvmShellForHome(home, script string) (*Result, error) {
 // RunInNvmShellForHomeContext executes an nvm-aware shell against an explicit
 // home and terminates the full subprocess group when ctx is cancelled.
 func RunInNvmShellForHomeContext(ctx context.Context, home, script string) (*Result, error) {
+	body := NvmShellScriptForHome(home, script)
 	if os.Geteuid() == 0 {
 		if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" && sudoUser != "root" {
 			if target, err := user.Lookup(sudoUser); err == nil && target.HomeDir != "" && filepath.Clean(home) == filepath.Clean(target.HomeDir) {
-				args := []string{"-n", "-H", "-u", target.Username, "env", "HOME=" + target.HomeDir, "bash", "-c", NvmShellScriptForHome(home, script)}
-				return RunWithInputContext(ctx, "", "sudo", args...)
+				return RunAsUserWithInputContext(ctx, &Context{InvokingUser: target}, "", "bash", "-c", body)
 			}
+			return nil, fmt.Errorf("cannot resolve the invoking user for home %s", home)
 		}
 	}
-	return RunWithInputContext(ctx, "", "bash", "-c", NvmShellScriptForHome(home, script))
+	return RunWithInputContext(ctx, "", "bash", "-c", body)
 }
 
 // RunInNvmShellForContext executes an nvm-aware shell as the user-level target.
@@ -408,14 +368,14 @@ func RunInNvmShellForContextInHomeWithContext(ctx context.Context, sys *Context,
 
 // NvmCommandExists checks if a binary is available inside an nvm-aware shell.
 func NvmCommandExists(name string) bool {
-	res, err := RunInNvmShell(fmt.Sprintf("command -v %s", name))
+	res, err := RunInNvmShell("command -v -- " + shellQuote(name))
 	return err == nil && res.ExitCode == 0 && strings.TrimSpace(res.Stdout) != ""
 }
 
 // NvmCommandExistsForHome checks a command in the nvm environment rooted at
 // home, avoiding accidental use of root's Node installation during sudo runs.
 func NvmCommandExistsForHome(home, name string) bool {
-	res, err := RunInNvmShellForHome(home, "command -v "+shellQuote(name))
+	res, err := RunInNvmShellForHome(home, "command -v -- "+shellQuote(name))
 	return err == nil && res != nil && res.ExitCode == 0 && strings.TrimSpace(res.Stdout) != ""
 }
 
@@ -427,7 +387,7 @@ func NvmCommandExistsForContext(sys *Context, name string) bool {
 // NvmCommandExistsForContextWithContext checks command availability for the
 // user-level target while honoring caller cancellation.
 func NvmCommandExistsForContextWithContext(ctx context.Context, sys *Context, name string) bool {
-	res, err := RunInNvmShellForContextWithContext(ctx, sys, fmt.Sprintf("command -v %s", name))
+	res, err := RunInNvmShellForContextWithContext(ctx, sys, "command -v -- "+shellQuote(name))
 	return err == nil && res != nil && res.ExitCode == 0 && strings.TrimSpace(res.Stdout) != ""
 }
 

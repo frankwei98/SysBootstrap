@@ -105,7 +105,7 @@ func TestRunWithContextDoesNotStartCommandWhenAlreadyCancelled(t *testing.T) {
 func TestNvmShellScript(t *testing.T) {
 	script := NvmShellScript("echo hello")
 
-	if !strings.Contains(script, `export NVM_DIR="`) {
+	if !strings.Contains(script, `export NVM_DIR='`) {
 		t.Error("expected NVM_DIR export")
 	}
 	if !strings.Contains(script, `source "$NVM_DIR/nvm.sh"`) {
