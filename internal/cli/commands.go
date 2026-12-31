@@ -28,7 +28,7 @@ const (
 
 // resolveRunMode determines the run mode from env var or interactive prompt.
 // Priority: SYS_BOOTSTRAP_RUN_MODE env > interactive prompt > error.
-func resolveRunMode(interactive bool) (RunMode, error) {
+func resolveRunMode(ctx context.Context, interactive bool) (RunMode, error) {
 	if env := os.Getenv("SYS_BOOTSTRAP_RUN_MODE"); env != "" {
 		switch env {
 		case "user":
@@ -41,14 +41,17 @@ func resolveRunMode(interactive bool) (RunMode, error) {
 	}
 
 	if interactive {
-		return runModeForm()
+		return runModeForm(ctx)
 	}
 
 	return "", fmt.Errorf("%s", i18n.T("run_noninteractive_no_mode"))
 }
 
 // runModeForm shows an interactive form to select the run mode.
-func runModeForm() (RunMode, error) {
+func runModeForm(ctx context.Context) (RunMode, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	mode := string(RunModeUser)
 	if err := huh.NewForm(
 		huh.NewGroup(
@@ -61,7 +64,10 @@ func runModeForm() (RunMode, error) {
 				).
 				Value(&mode),
 		),
-	).Run(); err != nil {
+	).RunWithContext(ctx); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
 		return "", err
 	}
 	return RunMode(mode), nil
@@ -90,7 +96,7 @@ func RunCmd(ctx context.Context, registry *modules.Registry) error {
 	defer log.Close()
 
 	// Resolve run mode
-	mode, err := resolveRunMode(isInteractiveTerminal())
+	mode, err := resolveRunMode(ctx, isInteractiveTerminal())
 	if err != nil {
 		return err
 	}
@@ -101,14 +107,14 @@ func RunCmd(ctx context.Context, registry *modules.Registry) error {
 	case RunModeUser:
 		log.Info(i18n.T("run_mode_user_header"))
 		// User-level mode: only show user-level modules, no base injection
-		selected, err = ui.ModuleSelectFiltered(registry, app.UserLevelModuleSet())
+		selected, err = ui.ModuleSelectFiltered(ctx, registry, app.UserLevelModuleSet())
 		if err != nil {
 			return err
 		}
 	case RunModeFull:
 		log.Info(i18n.T("run_mode_full_header"))
 		// Full mode: show all optional modules
-		selected, err = ui.ModuleSelect(registry)
+		selected, err = ui.ModuleSelect(ctx, registry)
 		if err != nil {
 			return err
 		}
@@ -126,7 +132,7 @@ func RunCmd(ctx context.Context, registry *modules.Registry) error {
 	}
 
 	// Root user install protection: check before collecting config
-	if err := app.CheckRootUserInstall(sys, ordered, isInteractiveTerminal()); err != nil {
+	if err := app.CheckRootUserInstallContext(ctx, sys, ordered, isInteractiveTerminal()); err != nil {
 		return err
 	}
 
@@ -142,7 +148,7 @@ func RunCmd(ctx context.Context, registry *modules.Registry) error {
 		resolved, saveNeeded := resolveAptMirror(cfg, st, isInteractiveTerminal())
 		if !resolved {
 			if saveNeeded {
-				mirrorChoice, err := aptMirrorForm(cfg)
+				mirrorChoice, err := aptMirrorForm(ctx, cfg)
 				if err != nil {
 					return err
 				}
@@ -157,31 +163,31 @@ func RunCmd(ctx context.Context, registry *modules.Registry) error {
 	for _, id := range ordered {
 		switch id {
 		case "ssh":
-			if err := ui.SSHConfigForm(cfg, sys); err != nil {
+			if err := ui.SSHConfigForm(ctx, cfg, sys); err != nil {
 				return err
 			}
 		case "ai":
-			if err := ui.AIConfigForm(cfg); err != nil {
+			if err := ui.AIConfigForm(ctx, cfg); err != nil {
 				return err
 			}
 		case "user":
-			if err := ui.UserConfigForm(cfg); err != nil {
+			if err := ui.UserConfigForm(ctx, cfg); err != nil {
 				return err
 			}
 		case "ssh_keygen":
-			if err := ui.SSHKeygenForm(cfg, sys); err != nil {
+			if err := ui.SSHKeygenForm(ctx, cfg, sys); err != nil {
 				return err
 			}
 		case "docker":
-			if err := ui.DockerConfigForm(cfg, sys); err != nil {
+			if err := ui.DockerConfigForm(ctx, cfg, sys); err != nil {
 				return err
 			}
 		case "timezone":
-			if err := ui.TimezoneConfigForm(cfg, sys); err != nil {
+			if err := ui.TimezoneConfigForm(ctx, cfg, sys); err != nil {
 				return err
 			}
 		case "fail2ban":
-			if err := ui.Fail2banConfigForm(cfg); err != nil {
+			if err := ui.Fail2banConfigForm(ctx, cfg); err != nil {
 				return err
 			}
 		}
@@ -209,7 +215,7 @@ func RunCmd(ctx context.Context, registry *modules.Registry) error {
 	}
 
 	// Confirm execution
-	confirmed, err := ui.ConfirmRun(planText)
+	confirmed, err := ui.ConfirmRun(ctx, planText)
 	if err != nil {
 		return err
 	}
@@ -371,7 +377,7 @@ func ModuleCmd(ctx context.Context, registry *modules.Registry, moduleID string)
 	// Ask for the AI selection before resolving its Node dependency. An explicit
 	// empty selection must be a no-op rather than installing Node unnecessarily.
 	if moduleID == "ai" && isInteractiveTerminal() {
-		if err := ui.AIConfigForm(cfg); err != nil {
+		if err := ui.AIConfigForm(ctx, cfg); err != nil {
 			return err
 		}
 		if !cfg.InstallClaudeCode && !cfg.InstallCodex {
@@ -389,7 +395,7 @@ func ModuleCmd(ctx context.Context, registry *modules.Registry, moduleID string)
 
 	// Root user install protection: covers target module + missing deps
 	modsToCheck := append([]string{moduleID}, missing...)
-	if err := app.CheckRootUserInstall(sys, modsToCheck, isInteractiveTerminal()); err != nil {
+	if err := app.CheckRootUserInstallContext(ctx, sys, modsToCheck, isInteractiveTerminal()); err != nil {
 		return err
 	}
 
@@ -397,6 +403,9 @@ func ModuleCmd(ctx context.Context, registry *modules.Registry, moduleID string)
 		log.Warnf(i18n.T("module_needs_deps"), m.Name(), strings.Join(missing, ", "))
 		if !isInteractiveTerminal() {
 			return fmt.Errorf(i18n.T("module_needs_deps_tty"), m.Name(), strings.Join(missing, ", "))
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		var confirm bool
 		if err := huh.NewForm(
@@ -406,7 +415,10 @@ func ModuleCmd(ctx context.Context, registry *modules.Registry, moduleID string)
 					Description(i18n.T("module_run_deps_desc")).
 					Value(&confirm),
 			),
-		).Run(); err != nil {
+		).RunWithContext(ctx); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			return err
 		}
 		if !confirm {
@@ -420,13 +432,13 @@ func ModuleCmd(ctx context.Context, registry *modules.Registry, moduleID string)
 		if !isInteractiveTerminal() {
 			return fmt.Errorf(i18n.T("module_needs_tty"), m.Name())
 		}
-		if err := ui.SSHConfigForm(cfg, sys); err != nil {
+		if err := ui.SSHConfigForm(ctx, cfg, sys); err != nil {
 			return err
 		}
 	case "ai":
 		if isInteractiveTerminal() {
 			if !cfg.AISelectionSet {
-				if err := ui.AIConfigForm(cfg); err != nil {
+				if err := ui.AIConfigForm(ctx, cfg); err != nil {
 					return err
 				}
 			}
@@ -439,35 +451,35 @@ func ModuleCmd(ctx context.Context, registry *modules.Registry, moduleID string)
 		if !isInteractiveTerminal() {
 			return fmt.Errorf(i18n.T("module_needs_tty"), m.Name())
 		}
-		if err := ui.UserConfigForm(cfg); err != nil {
+		if err := ui.UserConfigForm(ctx, cfg); err != nil {
 			return err
 		}
 	case "ssh_keygen":
 		if !isInteractiveTerminal() {
 			return fmt.Errorf(i18n.T("module_needs_tty"), m.Name())
 		}
-		if err := ui.SSHKeygenForm(cfg, sys); err != nil {
+		if err := ui.SSHKeygenForm(ctx, cfg, sys); err != nil {
 			return err
 		}
 	case "docker":
 		if !isInteractiveTerminal() {
 			break
 		}
-		if err := ui.DockerConfigForm(cfg, sys); err != nil {
+		if err := ui.DockerConfigForm(ctx, cfg, sys); err != nil {
 			return err
 		}
 	case "timezone":
 		if !isInteractiveTerminal() {
 			return fmt.Errorf(i18n.T("module_needs_tty"), m.Name())
 		}
-		if err := ui.TimezoneConfigForm(cfg, sys); err != nil {
+		if err := ui.TimezoneConfigForm(ctx, cfg, sys); err != nil {
 			return err
 		}
 	case "fail2ban":
 		if !isInteractiveTerminal() {
 			break
 		}
-		if err := ui.Fail2banConfigForm(cfg); err != nil {
+		if err := ui.Fail2banConfigForm(ctx, cfg); err != nil {
 			return err
 		}
 	}
@@ -685,7 +697,7 @@ func UninstallCmd(ctx context.Context, args []string) error {
 			}
 			formItems = append(formItems, ui.UninstallItemOption{ID: item.ID, Label: label})
 		}
-		selectedIDs, err = ui.UninstallSelectForm(formItems)
+		selectedIDs, err = ui.UninstallSelectForm(ctx, formItems)
 		if err != nil {
 			return err
 		}
@@ -720,7 +732,7 @@ func UninstallCmd(ctx context.Context, args []string) error {
 		fmt.Print(planText)
 		fmt.Println()
 
-		confirmed, err := ui.ConfirmUninstall(planText)
+		confirmed, err := ui.ConfirmUninstall(ctx, planText)
 		if err != nil {
 			return err
 		}
@@ -807,7 +819,10 @@ func resolveAptMirror(cfg *types.Config, st settings.Settings, interactive bool)
 
 // aptMirrorForm shows an interactive form to ask about CERNET APT mirror.
 // Returns the user's choice ("cernet" or "default").
-func aptMirrorForm(cfg *types.Config) (string, error) {
+func aptMirrorForm(ctx context.Context, cfg *types.Config) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	useCernet := false
 	if err := huh.NewForm(
 		huh.NewGroup(
@@ -816,7 +831,10 @@ func aptMirrorForm(cfg *types.Config) (string, error) {
 				Description(i18n.T("apt_mirror_form_desc")).
 				Value(&useCernet),
 		),
-	).Run(); err != nil {
+	).RunWithContext(ctx); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
 		return "", err
 	}
 	if useCernet {
@@ -827,7 +845,7 @@ func aptMirrorForm(cfg *types.Config) (string, error) {
 }
 
 // ConfigCmd handles the `config` command.
-func ConfigCmd(args []string) error {
+func ConfigCmd(ctx context.Context, args []string) error {
 	if len(args) != 0 && (len(args) != 2 || (args[0] != "language" && args[0] != "apt-mirror")) {
 		return fmt.Errorf("%s\n%s", i18n.T("config_lang_usage"), i18n.T("config_mirror_usage"))
 	}
@@ -873,11 +891,14 @@ func ConfigCmd(args []string) error {
 		return fmt.Errorf("%s", i18n.T("config_needs_tty"))
 	}
 
-	return interactiveConfig(&st)
+	return interactiveConfig(ctx, &st)
 }
 
 // interactiveConfig shows an interactive settings menu.
-func interactiveConfig(st *settings.Settings) error {
+func interactiveConfig(ctx context.Context, st *settings.Settings) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Language selection
 	langChoice := "en"
 	if st.Lang == "zh-CN" {
@@ -894,12 +915,18 @@ func interactiveConfig(st *settings.Settings) error {
 				).
 				Value(&langChoice),
 		),
-	).Run(); err != nil {
+	).RunWithContext(ctx); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return err
 	}
 	st.Lang = langChoice
 	i18n.SetLang(i18n.Lang(st.Lang))
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// APT mirror selection
 	mirrorChoice := settings.ValAptDefault
 	if st.AptMirror == settings.ValAptCernet {
@@ -916,7 +943,10 @@ func interactiveConfig(st *settings.Settings) error {
 				).
 				Value(&mirrorChoice),
 		),
-	).Run(); err != nil {
+	).RunWithContext(ctx); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return err
 	}
 	st.AptMirror = mirrorChoice

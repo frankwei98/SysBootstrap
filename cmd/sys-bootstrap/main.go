@@ -85,7 +85,7 @@ func main() {
 		}
 
 	case "config":
-		if err := cli.ConfigCmd(args[1:]); err != nil {
+		if err := cli.ConfigCmd(ctx, args[1:]); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
@@ -147,6 +147,9 @@ func mainMenu(ctx context.Context, registry *modules.Registry) error {
 	fmt.Println()
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		choice := "provisioning"
 		if err := huh.NewForm(
 			huh.NewGroup(
@@ -159,7 +162,10 @@ func mainMenu(ctx context.Context, registry *modules.Registry) error {
 					).
 					Value(&choice),
 			),
-		).Run(); err != nil {
+		).RunWithContext(ctx); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			return err
 		}
 
@@ -167,7 +173,7 @@ func mainMenu(ctx context.Context, registry *modules.Registry) error {
 		case "provisioning":
 			return cli.RunCmd(ctx, registry)
 		case "settings":
-			if err := cli.ConfigCmd(nil); err != nil {
+			if err := cli.ConfigCmd(ctx, nil); err != nil {
 				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			}
 			// Loop back to menu

@@ -1,6 +1,8 @@
 package app
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/user"
 	"testing"
@@ -121,5 +123,17 @@ func TestUserLevelModuleSet_ReturnsCopy(t *testing.T) {
 	s1["injected"] = true
 	if s2["injected"] {
 		t.Error("UserLevelModuleSet should return independent copies")
+	}
+}
+
+func TestCheckRootUserInstallContextHonorsCanceledContext(t *testing.T) {
+	t.Setenv("SYS_BOOTSTRAP_CONFIRM_ROOT_USER_INSTALL", "")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	sys := &system.Context{IsRoot: true}
+	err := CheckRootUserInstallContext(ctx, sys, []string{"node"}, true)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("CheckRootUserInstallContext(canceled) = %v, want context.Canceled", err)
 	}
 }

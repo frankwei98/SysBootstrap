@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -38,6 +39,11 @@ func UserLevelModuleSet() map[string]bool {
 // Returns nil if no warning needed or user confirmed. Returns error if
 // the user declined or if non-interactive mode can't confirm.
 func CheckRootUserInstall(sys *system.Context, moduleIDs []string, interactive bool) error {
+	return CheckRootUserInstallContext(context.Background(), sys, moduleIDs, interactive)
+}
+
+// CheckRootUserInstallContext is the context-aware form of CheckRootUserInstall.
+func CheckRootUserInstallContext(ctx context.Context, sys *system.Context, moduleIDs []string, interactive bool) error {
 	if !sys.IsRoot {
 		return nil // not root, no warning needed
 	}
@@ -79,6 +85,9 @@ func CheckRootUserInstall(sys *system.Context, moduleIDs []string, interactive b
 	}
 
 	// Show confirmation
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var confirm bool
 	if err := huh.NewForm(
 		huh.NewGroup(
@@ -89,7 +98,10 @@ func CheckRootUserInstall(sys *system.Context, moduleIDs []string, interactive b
 				Title(i18n.T("root_install_confirm")).
 				Value(&confirm),
 		),
-	).Run(); err != nil {
+	).RunWithContext(ctx); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return err
 	}
 	if !confirm {
