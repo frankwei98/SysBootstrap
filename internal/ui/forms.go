@@ -596,7 +596,13 @@ func DockerConfigForm(cfg *types.Config, sys *system.Context) error {
 				Title(i18n.T("form_docker_user")).
 				Description(i18n.T("form_docker_user_desc")).
 				Placeholder(system.TargetUsername(sys)).
-				Validate(validateDockerTargetUserInput).
+				Validate(func(value string) error {
+					candidate := strings.TrimSpace(value)
+					if candidate == cfg.NewUsername && modules.ValidateLinuxUsername(candidate) {
+						return nil
+					}
+					return validateDockerTargetUserInput(candidate)
+				}).
 				Value(&targetUser),
 		),
 	).Run(); err != nil {
