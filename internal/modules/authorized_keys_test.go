@@ -13,36 +13,24 @@ import (
 const testAuthorizedKeyPayload = "AAAAC3NzaC1lZDI1NTE5AAAAIGJjYWFhYmJiY2NjZGRkZWVlZWZmZmdoaGhoaWlpampq"
 
 func TestRunAuthorizedKeysHelperPreservesNotFoundIdentity(t *testing.T) {
-	sudoStub := filepath.Join(t.TempDir(), "sudo")
-	if err := os.WriteFile(sudoStub, []byte("#!/bin/sh\nprintf '%s\\n' '{\"error\":\"authorized_keys is missing\",\"not_found\":true}'\n"), 0o755); err != nil {
-		t.Fatal(err)
+	originalRun := runAuthorizedKeysAsUser
+	originalLookup := lookupUser
+	lookupUser = func(string) (*osuser.User, error) {
+		return &osuser.User{Username: "alice", HomeDir: "/home/alice"}, nil
 	}
-	originalSudoPath := authorizedKeysSudoPathFn
-	authorizedKeysSudoPathFn = func() (string, error) { return sudoStub, nil }
-	t.Cleanup(func() { authorizedKeysSudoPathFn = originalSudoPath })
-
+	runAuthorizedKeysAsUser = func(_ context.Context, account *osuser.User, env, mode string, _ []byte) ([]byte, error) {
+		if account.Username != "alice" || env != authorizedKeysHelperEnv || mode != "rollback" {
+			t.Fatalf("unexpected helper target or mode: %v %q %q", account, env, mode)
+		}
+		return []byte(`{"error":"authorized_keys is missing","not_found":true}`), nil
+	}
+	t.Cleanup(func() {
+		runAuthorizedKeysAsUser = originalRun
+		lookupUser = originalLookup
+	})
 	_, err := runAuthorizedKeysHelper(context.Background(), "alice", "/home/alice", "rollback", authorizedKeysHelperRequest{})
 	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("helper error = %v, want os.ErrNotExist identity", err)
-	}
-}
-
-func TestPreflightAuthorizedKeysForUserRequiresSudo(t *testing.T) {
-	originalLookup := lookupUser
-	originalSudoPath := authorizedKeysSudoPathFn
-	lookupUser = func(string) (*osuser.User, error) {
-		return &osuser.User{Username: "alice", Uid: "1000"}, nil
-	}
-	authorizedKeysSudoPathFn = func() (string, error) {
-		return "", errors.New("sudo not installed")
-	}
-	t.Cleanup(func() {
-		lookupUser = originalLookup
-		authorizedKeysSudoPathFn = originalSudoPath
-	})
-
-	if err := preflightAuthorizedKeysForUser("alice"); err == nil {
-		t.Fatal("expected missing sudo to fail before user mutation")
 	}
 }
 
