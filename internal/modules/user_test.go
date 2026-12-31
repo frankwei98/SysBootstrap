@@ -143,6 +143,24 @@ func TestUserRunRejectsUnavailableLoginShellBeforeCreatingAccount(t *testing.T) 
 	}
 }
 
+func TestUserRunRejectsMissingSudoBeforeCreatingAccount(t *testing.T) {
+	originalShellAvailable := loginShellAvailableFn
+	originalSudoAvailable := userSudoCommandExistsFn
+	loginShellAvailableFn = func(string) bool { return true }
+	userSudoCommandExistsFn = func(string) bool { return false }
+	t.Cleanup(func() {
+		loginShellAvailableFn = originalShellAvailable
+		userSudoCommandExistsFn = originalSudoAvailable
+	})
+
+	err := NewUserModule().Run(context.Background(), &system.Context{}, &types.Config{
+		NewUsername: "new_account", UserShell: "bash", UserAddSudo: true,
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "install sudo") {
+		t.Fatalf("expected sudo preflight error, got %v", err)
+	}
+}
+
 func TestValidateLinuxUsername(t *testing.T) {
 	for _, username := range []string{"deploy", "deploy_1", "user-name"} {
 		if !ValidateLinuxUsername(username) {
