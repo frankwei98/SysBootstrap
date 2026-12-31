@@ -848,20 +848,3 @@ func fileExists(path string) bool {
 	info, err := os.Lstat(path)
 	return err == nil && info.Mode().IsRegular()
 }
-
-func copyFile(src, dst string) error {
-	in, info, err := system.OpenExistingFileNoFollow(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	data, err := io.ReadAll(in)
-	if err != nil {
-		return fmt.Errorf("copy %s -> %s: %w", src, dst, err)
-	}
-	return copyFileData(data, dst, info.Mode())
-}
-
-func copyFileData(data []byte, dst string, mode os.FileMode) error {
-	return system.WriteFileAtomicallyAsInvokingUser(dst, data, mode)
-}

@@ -1045,28 +1045,6 @@ func TestDetectRCFiles_IncludesProfile(t *testing.T) {
 	}
 }
 
-// --- copyFile tests ---
-
-func TestCopyFile_CreatesBackup(t *testing.T) {
-	dir := t.TempDir()
-	src := filepath.Join(dir, "original")
-	dst := filepath.Join(dir, "backup")
-	content := "hello world\n"
-
-	os.WriteFile(src, []byte(content), 0o644)
-	if err := copyFile(src, dst); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	result, err := os.ReadFile(dst)
-	if err != nil {
-		t.Fatalf("cannot read backup: %v", err)
-	}
-	if string(result) != content {
-		t.Errorf("backup content = %q, want %q", string(result), content)
-	}
-}
-
 // --- ScanUninstallItems empty environment ---
 
 func TestScanUninstallItems_NothingInstalled(t *testing.T) {
