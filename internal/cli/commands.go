@@ -458,7 +458,7 @@ func ModuleCmd(ctx context.Context, registry *modules.Registry, moduleID string)
 		}
 	case "timezone":
 		if !isInteractiveTerminal() {
-			break
+			return fmt.Errorf(i18n.T("module_needs_tty"), m.Name())
 		}
 		if err := ui.TimezoneConfigForm(cfg, sys); err != nil {
 			return err

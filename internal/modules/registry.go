@@ -54,7 +54,8 @@ func (r *Registry) IDs() []string {
 // that must appear before the dependent when both are present.
 func (r *Registry) conditionalDeps() map[string][]string {
 	return map[string][]string{
-		"ssh": {"user"},
+		"ssh":    {"user"},
+		"docker": {"user"},
 	}
 }
 
