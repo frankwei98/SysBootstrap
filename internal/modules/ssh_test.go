@@ -193,34 +193,21 @@ func TestSSHPlanUFWActiveAllow(t *testing.T) {
 	}
 }
 
-func TestSSHPlanUFWActiveDeny(t *testing.T) {
+func TestSSHCheckWarnsWithoutPlanningUnrequestedUFWChanges(t *testing.T) {
+	env := newSSHRunTestEnvironment(t)
+	if err := os.WriteFile(env.configPath, []byte("Port 22122\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	originalReady := sshServiceReadyFn
+	sshServiceReadyFn = func() bool { return true }
+	t.Cleanup(func() { sshServiceReadyFn = originalReady })
 	m := NewSSHModule()
-	sys := &system.Context{HasUFW: true, UFWActive: true}
+	sys := &system.Context{HasSSHD: true, HasSSHDService: true, HasUFW: true, UFWActive: true}
 	cfg := &types.Config{SSHPort: 22122, SSHAllowUFW: false}
 
-	steps, err := m.Plan(context.Background(), sys, cfg)
-	if err != nil {
-		t.Fatalf("Plan failed: %v", err)
-	}
-
-	foundWarning := false
-	foundAllow := false
-	for _, s := range steps {
-		if s.Title == "UFW firewall warning" {
-			foundWarning = true
-			if s.Risk != "manual-step" {
-				t.Errorf("UFW warning risk = %q, want manual-step", s.Risk)
-			}
-		}
-		if s.Title == "Allow SSH port in UFW" {
-			foundAllow = true
-		}
-	}
-	if !foundWarning {
-		t.Error("expected 'UFW firewall warning' step not found")
-	}
-	if foundAllow {
-		t.Error("unexpected 'Allow SSH port in UFW' step when SSHAllowUFW=false")
+	check := m.Check(context.Background(), sys, cfg)
+	if !check.Satisfied || len(check.Warnings) != 1 {
+		t.Fatalf("Check = %#v, want satisfied with a UFW warning", check)
 	}
 }
 
@@ -268,7 +255,7 @@ func useTempSSHDRunDir(t *testing.T) {
 
 func TestSSHGuardDisableRootPassWithoutKey(t *testing.T) {
 	m := NewSSHModule()
-	sys := &system.Context{}
+	sys := &system.Context{CurrentUser: &user.User{Username: "sys-bootstrap-test-missing-user"}}
 	cfg := &types.Config{
 		SSHDisableRoot: true,
 		SSHDisablePass: true,
@@ -523,7 +510,10 @@ func TestSSHPlanUsesEffectiveDaemonState(t *testing.T) {
 	steps, err := NewSSHModule().Plan(context.Background(), &system.Context{
 		HasSSHD:        true,
 		HasSSHDService: true,
-	}, &types.Config{SSHPort: 22122, SSHDisableRoot: true, SSHDisablePass: true})
+	}, &types.Config{
+		SSHPort: 22122, SSHDisableRoot: true, SSHDisablePass: true,
+		NewUsername: "deployer", UserAddKey: true, UserGitHubUser: "deployer",
+	})
 	if err != nil {
 		t.Fatalf("Plan failed: %v", err)
 	}
@@ -750,12 +740,13 @@ func TestSSHPlanDisablesKeyboardInteractiveAuthenticationWithPassword(t *testing
 
 func TestSSHPlanSkipsAuthorizedKeyWhenAlreadyPresent(t *testing.T) {
 	key := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGJjYWFhYmJiY2NjZGRkZWVlZWZmZmdoaGhoaWlpampq"
+	otherKey := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGZvb29vb29vb29vb29vb29vb29vb29vb29vb29vb29v"
 	home := t.TempDir()
 	sshDir := filepath.Join(home, ".ssh")
 	if err := os.MkdirAll(sshDir, 0o700); err != nil {
 		t.Fatalf("mkdir .ssh: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(sshDir, "authorized_keys"), []byte(key+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(sshDir, "authorized_keys"), []byte(key+" workstation\nrestrict "+otherKey+" server\n"), 0o600); err != nil {
 		t.Fatalf("write authorized_keys: %v", err)
 	}
 
@@ -784,7 +775,7 @@ func TestSSHPlanSkipsAuthorizedKeyWhenAlreadyPresent(t *testing.T) {
 	steps, err := m.Plan(context.Background(), sys, &types.Config{
 		SSHPort:      22122,
 		SSHAddKey:    true,
-		SSHPublicKey: key,
+		SSHPublicKey: key + " laptop\n" + otherKey,
 	})
 	if err != nil {
 		t.Fatalf("Plan failed: %v", err)
@@ -803,7 +794,8 @@ bantime = 1h
 [sshd]
 enabled = true
 backend = systemd
-port = 2222
+port_name = ssh-alt
+Port = 2222
 `
 	output, changed := rewriteFail2banSSHDPort(input, 22333)
 	if !changed {
@@ -812,8 +804,8 @@ port = 2222
 	if !strings.Contains(output, "port = 22333") {
 		t.Fatalf("rewritten output missing new port:\n%s", output)
 	}
-	if strings.Contains(output, "port = 2222") {
-		t.Fatalf("rewritten output still contains old port:\n%s", output)
+	if strings.Contains(output, "Port = 2222") || !strings.Contains(output, "port_name = ssh-alt") {
+		t.Fatalf("rewritten output did not preserve unrelated settings or remove the old port:\n%s", output)
 	}
 }
 
@@ -888,6 +880,9 @@ exit 0
 	}
 	if !strings.Contains(text, "systemctl restart fail2ban") {
 		t.Fatalf("expected fail2ban restart, got:\n%s", text)
+	}
+	if !strings.Contains(text, "fail2ban-client status sshd") {
+		t.Fatalf("expected readiness check for the sshd jail, got:\n%s", text)
 	}
 }
 
@@ -1689,11 +1684,16 @@ func TestSSHRunReportsEmergencyWhenRollbackLeavesNewListeningPort(t *testing.T) 
 }
 
 func TestSSHDPreCheck_StockConfig(t *testing.T) {
-	origPath := sshConfigPath
-	sshConfigPath = "testdata/sshd_config/stock_debian.conf"
-	t.Cleanup(func() { sshConfigPath = origPath })
-
-	err := sshdPreCheck(context.Background(), &system.Context{}, newQuietLogger(t))
+	env := newSSHRunTestEnvironment(t)
+	fixture, err := os.ReadFile("testdata/sshd_config/stock_debian.conf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := strings.ReplaceAll(string(fixture), "/etc/ssh/sshd_config.d/", filepath.Dir(managedSSHDropIn)+"/")
+	if err := os.WriteFile(env.configPath, []byte(config), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err = sshdPreCheck(&types.Config{SSHDisableRoot: true, SSHDisablePass: true})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1704,9 +1704,51 @@ func TestSSHDPreCheck_NoInclude(t *testing.T) {
 	sshConfigPath = "testdata/sshd_config/no_include.conf"
 	t.Cleanup(func() { sshConfigPath = origPath })
 
-	err := sshdPreCheck(context.Background(), &system.Context{}, newQuietLogger(t))
+	err := sshdPreCheck(&types.Config{})
 	if err == nil {
 		t.Fatal("expected error for config without Include")
+	}
+}
+
+func TestSSHDPreCheckChecksEarlierIncludesAndAliases(t *testing.T) {
+	newSSHRunTestEnvironment(t)
+	before := filepath.Join(filepath.Dir(managedSSHDropIn), "00-cloud.conf")
+	cfg := &types.Config{SSHDisablePass: true}
+	for _, tc := range []struct {
+		content string
+		blocked bool
+	}{
+		{"ChallengeResponseAuthentication=yes\n", true},
+		{"KbdInteractiveAuthentication=no\nPasswordAuthentication = no\n", false},
+	} {
+		if err := os.WriteFile(before, []byte(tc.content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		err := sshdPreCheck(cfg)
+		if (err != nil) != tc.blocked {
+			t.Fatalf("precheck with %q = %v, blocked = %t", tc.content, err, tc.blocked)
+		}
+	}
+}
+
+func TestSSHHardeningUsesExistingNonRootKey(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("test fixture uses the current non-root user's file ownership")
+	}
+	newSSHRunTestEnvironment(t)
+	sys := newSSHRunTestAccessPath(t)
+	sys.HasSSHD = true
+	sys.HasSSHDService = true
+	module := NewSSHModule()
+	cfg := &types.Config{SSHPort: 22122, SSHDisableRoot: true, SSHDisablePass: true}
+	if _, err := module.Plan(context.Background(), sys, cfg); err != nil {
+		t.Fatalf("plan with existing public key: %v", err)
+	}
+	module.SetCheckpoint(func(_ context.Context, paths []types.AccessPath) (bool, error) {
+		return len(paths) == 1 && paths[0].Username == sys.CurrentUser.Username, nil
+	})
+	if err := module.Run(context.Background(), sys, cfg, newQuietLogger(t)); err != nil {
+		t.Fatalf("run with existing public key: %v", err)
 	}
 }
 
