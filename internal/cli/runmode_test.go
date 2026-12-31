@@ -2,14 +2,13 @@ package cli
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/frankwei98/sys-bootstrap/internal/logging"
 	"github.com/frankwei98/sys-bootstrap/internal/modules"
 	"github.com/frankwei98/sys-bootstrap/internal/system"
+	"github.com/frankwei98/sys-bootstrap/internal/testutil"
 	"github.com/frankwei98/sys-bootstrap/internal/types"
 )
 
@@ -86,10 +85,7 @@ func TestMissingDependenciesUseTargetExecutionConfig(t *testing.T) {
 
 func TestMissingDependenciesTreatsReadyBaseAsSatisfied(t *testing.T) {
 	binDir := t.TempDir()
-	dpkgPath := filepath.Join(binDir, "dpkg-query")
-	if err := os.WriteFile(dpkgPath, []byte("#!/bin/sh\necho installed\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.StubDpkgInstalled(t, binDir, true)
 	t.Setenv("PATH", binDir)
 
 	registry := modules.NewRegistry()

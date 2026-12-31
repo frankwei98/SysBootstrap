@@ -2,12 +2,11 @@ package modules
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/frankwei98/sys-bootstrap/internal/system"
+	"github.com/frankwei98/sys-bootstrap/internal/testutil"
 	"github.com/frankwei98/sys-bootstrap/internal/types"
 )
 
@@ -107,10 +106,7 @@ func TestBaseCheckDoesNotMentionZellij(t *testing.T) {
 
 func TestBaseAlwaysPlansSystemRefreshWhenPackagesAreInstalled(t *testing.T) {
 	binDir := t.TempDir()
-	dpkgPath := filepath.Join(binDir, "dpkg-query")
-	if err := os.WriteFile(dpkgPath, []byte("#!/bin/sh\necho installed\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.StubDpkgInstalled(t, binDir, true)
 	t.Setenv("PATH", binDir)
 
 	module := NewBaseModule()

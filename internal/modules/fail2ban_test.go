@@ -13,6 +13,7 @@ import (
 
 	"github.com/frankwei98/sys-bootstrap/internal/logging"
 	"github.com/frankwei98/sys-bootstrap/internal/system"
+	"github.com/frankwei98/sys-bootstrap/internal/testutil"
 	"github.com/frankwei98/sys-bootstrap/internal/types"
 	"golang.org/x/sys/unix"
 )
@@ -145,7 +146,7 @@ func TestFail2banCheckWarnsWhenExistingJailMatchesFallbackPort(t *testing.T) {
 
 	tempBin := t.TempDir()
 	t.Setenv("PATH", tempBin+":"+origPath)
-	writeFakeCommand(t, tempBin, "dpkg-query", "#!/bin/sh\necho installed\n")
+	testutil.StubDpkgInstalled(t, tempBin, true)
 	writeFakeCommand(t, tempBin, "systemctl", `#!/bin/sh
 case "$1" in
   is-enabled) echo enabled ;;
@@ -320,10 +321,7 @@ func TestFail2banRunInstallsWritesAndValidates(t *testing.T) {
 	logFile := filepath.Join(t.TempDir(), "fail2ban-run.log")
 	fail2banManagedJailPath = filepath.Join(t.TempDir(), "jail.d", "99-sys-bootstrap.local")
 
-	writeFakeCommand(t, tempBin, "dpkg-query", `#!/bin/sh
-echo "dpkg-query $*" >> "$SYSBOOTSTRAP_TEST_LOG"
-exit 1
-`)
+	testutil.StubDpkgInstalled(t, tempBin, false)
 	writeFakeCommand(t, tempBin, "apt-get", `#!/bin/sh
 echo "apt-get $*" >> "$SYSBOOTSTRAP_TEST_LOG"
 exit 0
@@ -448,7 +446,7 @@ func TestFail2banRunRollsBackExistingJailOnValidationFailure(t *testing.T) {
 		t.Fatalf("set test xattr: %v", xattrErr)
 	}
 
-	writeFakeCommand(t, tempBin, "dpkg-query", "#!/bin/sh\necho installed\n")
+	testutil.StubDpkgInstalled(t, tempBin, true)
 	writeFakeCommand(t, tempBin, "systemctl", `#!/bin/sh
 echo "systemctl $*" >> "$SYSBOOTSTRAP_TEST_LOG"
 case "$1" in
@@ -530,7 +528,7 @@ func TestFail2banRunRestartsActiveDisabledServiceAfterJailChange(t *testing.T) {
 	t.Setenv("FAIL2BAN_TEST_JAIL", fail2banManagedJailPath)
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 
-	writeFakeCommand(t, binDir, "dpkg-query", "#!/bin/sh\necho installed\n")
+	testutil.StubDpkgInstalled(t, binDir, true)
 	writeFakeCommand(t, binDir, "systemctl", `#!/bin/sh
 case "$*" in
   "is-enabled fail2ban")
@@ -591,7 +589,7 @@ func TestFail2banRunRollsBackExistingJailAfterRestartFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	writeFakeCommand(t, tempBin, "dpkg-query", "#!/bin/sh\necho installed\n")
+	testutil.StubDpkgInstalled(t, tempBin, true)
 	writeFakeCommand(t, tempBin, "fail2ban-client", "#!/bin/sh\nexit 0\n")
 	writeFakeCommand(t, tempBin, "systemctl", `#!/bin/sh
 echo "systemctl $*" >> "$SYSBOOTSTRAP_TEST_LOG"
@@ -655,7 +653,7 @@ func TestFail2banRunRestoresServiceWhenMatchingJailRestartFails(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	writeFakeCommand(t, tempBin, "dpkg-query", "#!/bin/sh\necho installed\n")
+	testutil.StubDpkgInstalled(t, tempBin, true)
 	writeFakeCommand(t, tempBin, "fail2ban-client", "#!/bin/sh\nexit 0\n")
 	writeFakeCommand(t, tempBin, "systemctl", `#!/bin/sh
 case "$1" in
@@ -702,7 +700,7 @@ func TestFail2banRunRemovesNewJailOnValidationFailure(t *testing.T) {
 
 	tempBin := t.TempDir()
 	fail2banManagedJailPath = filepath.Join(t.TempDir(), "jail.d", "99-sys-bootstrap.local")
-	writeFakeCommand(t, tempBin, "dpkg-query", "#!/bin/sh\necho installed\n")
+	testutil.StubDpkgInstalled(t, tempBin, true)
 	writeFakeCommand(t, tempBin, "fail2ban-client", "#!/bin/sh\nexit 1\n")
 	writeFakeCommand(t, tempBin, "systemctl", `#!/bin/sh
 case "$1" in
