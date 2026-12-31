@@ -51,7 +51,7 @@ func TestTimezonePlanNoStepsWhenAlreadyTarget(t *testing.T) {
 	if !system.CommandExists("timedatectl") {
 		t.Skip("timedatectl not available")
 	}
-	current, ok := currentTimezone()
+	current, ok := currentTimezoneContext(context.Background())
 	if !ok || current == "" {
 		t.Skip("current timezone not available")
 	}
@@ -122,5 +122,13 @@ exit 0
 	text := string(content)
 	if !strings.Contains(text, "timedatectl set-timezone Asia/Shanghai") {
 		t.Fatalf("timezone run log missing set-timezone command:\n%s", text)
+	}
+}
+
+func TestTimezonePlanRequiresTimedatectl(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	_, err := NewTimezoneModule().Plan(context.Background(), &system.Context{}, &types.Config{Timezone: "Etc/UTC"})
+	if err == nil || !strings.Contains(err.Error(), "timedatectl is not available") {
+		t.Fatalf("Plan() = %v, want missing timedatectl guidance", err)
 	}
 }

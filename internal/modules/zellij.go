@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
+	"runtime"
 
 	"github.com/frankwei98/sys-bootstrap/internal/logging"
 	"github.com/frankwei98/sys-bootstrap/internal/system"
@@ -58,24 +58,16 @@ func (m *ZellijModule) Run(ctx context.Context, sys *system.Context, cfg *types.
 }
 
 func installZellij(ctx context.Context) error {
-	// Determine architecture from runtime.
-	runtimeArch := system.RunQuietOutput("uname", "-m")
-	goarch := ""
-	switch {
-	case strings.Contains(runtimeArch, "x86_64"), strings.Contains(runtimeArch, "amd64"):
-		goarch = "amd64"
-	case strings.Contains(runtimeArch, "aarch64"), strings.Contains(runtimeArch, "arm64"):
-		goarch = "arm64"
-	}
+	goarch := runtime.GOARCH
 
 	assetName := zellijAssetForArch(goarch)
 	expectedSHA256 := zellijSHA256ForArch(goarch)
 	if assetName == "" || expectedSHA256 == "" {
-		return fmt.Errorf("unsupported architecture for zellij: %s", runtimeArch)
+		return fmt.Errorf("unsupported architecture for zellij: %s", goarch)
 	}
 
 	url := fmt.Sprintf("https://github.com/zellij-org/zellij/releases/download/%s/%s", zellijVersion, assetName)
-	tmpdir, err := os.MkdirTemp("", "zellij-*")
+	tmpdir, err := os.MkdirTemp("/tmp", "zellij-*")
 	if err != nil {
 		return fmt.Errorf("cannot create temp directory: %w", err)
 	}
@@ -83,12 +75,8 @@ func installZellij(ctx context.Context) error {
 
 	archivePath := filepath.Join(tmpdir, "zellij.tar.gz")
 	curlArgs := []string{"-fsSL", "--connect-timeout", "10", "--max-time", "60", "--retry", "2", "-o", archivePath, url}
-	if res, err := system.RunWithContext(ctx, "curl", curlArgs...); err != nil || res.ExitCode != 0 {
-		detail := ""
-		if res != nil {
-			detail = res.Stderr
-		}
-		return fmt.Errorf("zellij download failed: %s", detail)
+	if res, err := system.RunWithContext(ctx, "curl", curlArgs...); err != nil || res == nil || res.ExitCode != 0 {
+		return formatCommandErrorForContext(ctx, "zellij download failed", res, err)
 	}
 
 	if err := verifyFileSHA256(archivePath, expectedSHA256); err != nil {
@@ -100,12 +88,26 @@ func installZellij(ctx context.Context) error {
 		return fmt.Errorf("cannot create extract directory: %w", err)
 	}
 
-	script := fmt.Sprintf(`set -euo pipefail
-tar -xzf %s -C %s
-install -m 0755 %s/zellij /usr/local/bin/zellij
-`, shellQuote(archivePath), shellQuote(extractDir), shellQuote(extractDir))
-	if res, err := system.RunWithContext(ctx, "bash", "-c", script); err != nil || res == nil || res.ExitCode != 0 {
-		return system.FormatCommandError("zellij extraction failed", res, err)
+	if res, err := system.RunWithContext(ctx, "tar", "-xzf", archivePath, "-C", extractDir); err != nil || res == nil || res.ExitCode != 0 {
+		return formatCommandErrorForContext(ctx, "zellij extraction failed", res, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	binary, _, err := system.OpenExistingFileNoFollow(filepath.Join(extractDir, "zellij"))
+	if err != nil {
+		return fmt.Errorf("open extracted zellij binary: %w", err)
+	}
+	defer binary.Close()
+	const binDir = "/usr/local/bin"
+	if err := system.RejectSymlinkPath(binDir); err != nil {
+		return fmt.Errorf("refusing unsafe zellij installation directory: %w", err)
+	}
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		return fmt.Errorf("create zellij installation directory: %w", err)
+	}
+	if err := system.WriteReaderAtomically(filepath.Join(binDir, "zellij"), binary, 0o755); err != nil {
+		return fmt.Errorf("install zellij: %w", err)
 	}
 
 	if !system.CommandExists("zellij") {

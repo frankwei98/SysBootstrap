@@ -29,29 +29,46 @@ func (m *AIModule) DefaultEnabled() bool   { return false }
 func (m *AIModule) RequiresRoot() bool     { return false }
 func (m *AIModule) Dependencies() []string { return []string{"node"} }
 
+type aiInstallState struct {
+	installClaude bool
+	installCodex  bool
+	hasNode       bool
+	hasPnpm       bool
+	repairStartup bool
+}
+
+func inspectAIInstall(ctx context.Context, sys *system.Context, claude, codex bool) aiInstallState {
+	if !claude && !codex {
+		return aiInstallState{}
+	}
+	state := aiInstallState{
+		installClaude: claude && !aiToolWorksForCheck(ctx, sys, "claude"),
+		installCodex:  codex && !aiToolWorksForCheck(ctx, sys, "codex"),
+	}
+	if _, err := os.Stat(filepath.Join(system.NvmDirForContext(sys), "nvm.sh")); err == nil {
+		state.hasNode = nvmCommandExistsForAI(ctx, sys, "node")
+		state.hasPnpm = state.hasNode && nvmCommandExistsForAI(ctx, sys, "pnpm")
+		state.repairStartup = state.hasPnpm && !pnpmShellPathConfigured(sys)
+	}
+	return state
+}
+
 func (m *AIModule) Check(ctx context.Context, sys *system.Context, cfg *types.Config) CheckResult {
-	installClaude, installCodex := requestedAITools(cfg)
-	if !installClaude && !installCodex {
+	claude, codex := requestedAITools(cfg)
+	if !claude && !codex {
 		return CheckResult{Satisfied: true, Message: "No AI CLI tools requested"}
 	}
-	if _, err := os.Stat(filepath.Join(system.NvmDirForContext(sys), "nvm.sh")); err != nil {
-		return CheckResult{Satisfied: false, Message: "Node.js not installed (run node module first)"}
-	}
-	if !nvmCommandExistsForAI(ctx, sys, "node") {
-		return CheckResult{Satisfied: false, Message: "Node.js not installed (run node module first)"}
-	}
-
-	hasClaude := aiToolWorksForCheck(ctx, sys, "claude")
-	hasCodex := aiToolWorksForCheck(ctx, sys, "codex")
-	requestedToolsReady := (!installClaude || hasClaude) && (!installCodex || hasCodex)
-	if requestedToolsReady {
-		// Only require pnpm shell path if pnpm is actually installed
-		if nvmCommandExistsForAI(ctx, sys, "pnpm") && !pnpmShellPathConfigured(sys) {
-			return CheckResult{Satisfied: false, Message: "Requested AI tools installed, but pnpm global bin is missing from shell startup files"}
+	state := inspectAIInstall(ctx, sys, claude, codex)
+	if state.installClaude || state.installCodex {
+		if !state.hasNode {
+			return CheckResult{Satisfied: false, Message: "Node.js not installed (run node module first)"}
 		}
-		return CheckResult{Satisfied: true, Message: requestedAIToolsMessage(installClaude, installCodex, "installed")}
+		return CheckResult{Satisfied: false, Message: requestedAIToolsMessage(state.installClaude, state.installCodex, "missing")}
 	}
-	return CheckResult{Satisfied: false, Message: requestedAIToolsMessage(installClaude && !hasClaude, installCodex && !hasCodex, "missing")}
+	if state.repairStartup {
+		return CheckResult{Satisfied: false, Message: "Requested AI tools installed, but pnpm global bin is missing from shell startup files"}
+	}
+	return CheckResult{Satisfied: true, Message: requestedAIToolsMessage(claude, codex, "installed")}
 }
 
 func requestedAIToolsMessage(claude, codex bool, state string) string {
@@ -69,27 +86,22 @@ func (m *AIModule) Plan(ctx context.Context, sys *system.Context, cfg *types.Con
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var steps []types.Step
-	installClaude, installCodex := requestedAITools(cfg)
-	pmDetail := "pnpm when available, otherwise npm"
+	claude, codex := requestedAITools(cfg)
+	state := inspectAIInstall(ctx, sys, claude, codex)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
-	if installClaude && !aiToolWorksForCheck(ctx, sys, "claude") {
+	var steps []types.Step
+	const pmDetail = "pnpm when available, otherwise npm"
+	if state.installClaude {
 		steps = append(steps, types.Step{Module: "ai", Title: "Install Claude Code", Detail: "@anthropic-ai/claude-code — " + pmDetail})
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if installCodex && !aiToolWorksForCheck(ctx, sys, "codex") {
+	if state.installCodex {
 		steps = append(steps, types.Step{Module: "ai", Title: "Install Codex", Detail: "@openai/codex — " + pmDetail})
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if (installClaude || installCodex) && nvmCommandExistsForAI(ctx, sys, "pnpm") && !pnpmShellPathConfigured(sys) {
+	if state.repairStartup {
 		steps = append(steps, types.Step{Module: "ai", Title: "Update shell startup", Detail: "Add PNPM_HOME to shell rc files"})
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
 	}
 	return steps, nil
 }
@@ -98,42 +110,36 @@ func (m *AIModule) Run(ctx context.Context, sys *system.Context, cfg *types.Conf
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	installClaude, installCodex := requestedAITools(cfg)
-	if !installClaude && !installCodex {
-		log.Info("No AI CLI tools selected, skipping installation")
-		return nil
+	claude, codex := requestedAITools(cfg)
+	state := inspectAIInstall(ctx, sys, claude, codex)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if _, err := os.Stat(filepath.Join(system.NvmDirForContext(sys), "nvm.sh")); err != nil {
-		return fmt.Errorf("required Node.js runtime is not installed — please run the node module first")
-	}
-	if !nvmCommandExistsForAI(ctx, sys, "node") {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return fmt.Errorf("required Node.js runtime is not installed — please run the node module first")
-	}
-
-	// Detect package manager inside nvm-aware shell
-	pm := "npm"
-	if nvmCommandExistsForAI(ctx, sys, "pnpm") {
-		pm = "pnpm"
-	} else {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		log.Warn("pnpm not found in nvm environment, falling back to npm")
-	}
-	log.Infof("Using %s for installation", pm)
-	if pm == "pnpm" {
-		if err := ensurePnpmUserDirsContext(ctx, sys); err != nil {
-			return err
-		}
+	if state.repairStartup {
 		if err := ensurePnpmShellPathContext(ctx, sys); err != nil {
 			return err
 		}
 	}
+	if !state.installClaude && !state.installCodex {
+		log.Info("No requested AI CLI tools need installation")
+		return nil
+	}
+	if !state.hasNode {
+		return fmt.Errorf("required Node.js runtime is not installed — please run the node module first")
+	}
 
-	if installClaude {
+	pm := "npm"
+	if state.hasPnpm {
+		pm = "pnpm"
+		if err := ensurePnpmUserDirsContext(ctx, sys); err != nil {
+			return err
+		}
+	} else {
+		log.Warn("pnpm not found in nvm environment, falling back to npm")
+	}
+	log.Infof("Using %s for installation", pm)
+
+	if state.installClaude {
 		log.Info("Installing Claude Code...")
 		script := fmt.Sprintf("%s install -g @anthropic-ai/claude-code", pm)
 		if pm == "pnpm" {
@@ -141,7 +147,7 @@ func (m *AIModule) Run(ctx context.Context, sys *system.Context, cfg *types.Conf
 pnpm config set global-bin-dir "$PNPM_HOME/bin"
 ` + script
 		}
-		if res, err := runAIShellForContext(ctx, sys, script); err != nil || res.ExitCode != 0 {
+		if res, err := runAIShellForContext(ctx, sys, script); err != nil || res == nil || res.ExitCode != 0 {
 			return formatCommandErrorForContext(ctx, "Claude Code installation failed", res, err)
 		}
 		if err := verifyClaudeCodeContext(ctx, sys, pm, log); err != nil {
@@ -150,7 +156,7 @@ pnpm config set global-bin-dir "$PNPM_HOME/bin"
 		log.Success("Claude Code installed")
 	}
 
-	if installCodex {
+	if state.installCodex {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -161,7 +167,7 @@ pnpm config set global-bin-dir "$PNPM_HOME/bin"
 pnpm config set global-bin-dir "$PNPM_HOME/bin"
 ` + script
 		}
-		if res, err := runAIShellForContext(ctx, sys, script); err != nil || res.ExitCode != 0 {
+		if res, err := runAIShellForContext(ctx, sys, script); err != nil || res == nil || res.ExitCode != 0 {
 			return formatCommandErrorForContext(ctx, "Codex installation failed", res, err)
 		}
 		if err := verifyAIToolContext(ctx, sys, "codex"); err != nil {
@@ -223,7 +229,7 @@ func verifyClaudeCodeContext(ctx context.Context, sys *system.Context, pm string
 		log.Warnf("Claude Code verification failed, running postinstall repair: %v", err)
 	}
 
-	if res, err := runAIShellForContext(ctx, sys, claudeCodePostinstallScript()); err != nil || res.ExitCode != 0 {
+	if res, err := runAIShellForContext(ctx, sys, claudeCodePostinstallScript()); err != nil || res == nil || res.ExitCode != 0 {
 		return formatCommandErrorForContext(ctx, "Claude Code postinstall repair failed", res, err)
 	}
 	if err := verifyAIToolContext(ctx, sys, "claude"); err != nil {

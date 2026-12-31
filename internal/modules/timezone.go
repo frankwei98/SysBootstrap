@@ -33,7 +33,7 @@ func (m *TimezoneModule) Check(ctx context.Context, sys *system.Context, cfg *ty
 	if _, err := time.LoadLocation(target); err != nil {
 		return CheckResult{Satisfied: false, Message: fmt.Sprintf("invalid timezone %q: %v", target, err)}
 	}
-	current, ok := currentTimezone()
+	current, ok := currentTimezoneContext(ctx)
 	if !ok || current == "" {
 		return CheckResult{Satisfied: false, Message: "timezone not detected"}
 	}
@@ -48,10 +48,16 @@ func (m *TimezoneModule) Plan(ctx context.Context, sys *system.Context, cfg *typ
 	if err != nil {
 		return nil, err
 	}
+	if !system.CommandExists("timedatectl") {
+		return nil, fmt.Errorf("timedatectl is not available on this system")
+	}
 	if _, err := time.LoadLocation(target); err != nil {
 		return nil, fmt.Errorf("invalid timezone %q: %w", target, err)
 	}
-	current, ok := currentTimezone()
+	current, ok := currentTimezoneContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if ok && current == target {
 		return nil, nil
 	}
@@ -71,14 +77,14 @@ func (m *TimezoneModule) Run(ctx context.Context, sys *system.Context, cfg *type
 	if _, err := time.LoadLocation(target); err != nil {
 		return fmt.Errorf("invalid timezone %q: %w", target, err)
 	}
-	current, ok := currentTimezone()
+	current, ok := currentTimezoneContext(ctx)
 	if ok && current == target {
 		log.Infof("Timezone already set to %s, skipping", target)
 		return nil
 	}
 	log.Infof("Setting timezone to %s...", target)
-	if res, err := system.Run("timedatectl", "set-timezone", target); err != nil || res.ExitCode != 0 {
-		return system.FormatCommandError("failed to set timezone", res, err)
+	if res, err := system.RunWithContext(ctx, "timedatectl", "set-timezone", target); err != nil || res == nil || res.ExitCode != 0 {
+		return formatCommandErrorForContext(ctx, "failed to set timezone", res, err)
 	}
 	log.Successf("Timezone set to %s", target)
 	return nil
@@ -91,11 +97,11 @@ func requestedTimezone(cfg *types.Config) (string, error) {
 	return strings.TrimSpace(cfg.Timezone), nil
 }
 
-func currentTimezone() (string, bool) {
+func currentTimezoneContext(ctx context.Context) (string, bool) {
 	if !system.CommandExists("timedatectl") {
 		return "", false
 	}
-	res, err := system.Run("timedatectl", "show", "--property=Timezone", "--value")
+	res, err := system.RunWithContext(ctx, "timedatectl", "show", "--property=Timezone", "--value")
 	if err != nil || res == nil || res.ExitCode != 0 {
 		return "", false
 	}

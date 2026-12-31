@@ -188,3 +188,22 @@ func TestSSHKeygenSkipsEncryptedKeyWithoutPassphrase(t *testing.T) {
 		t.Fatalf("unexpected public key after passphrase-protected recovery: %v", err)
 	}
 }
+
+func TestSSHKeygenPlanRejectsInvalidTypeAndLinkedKey(t *testing.T) {
+	home := t.TempDir()
+	sys := &system.Context{CurrentUser: &user.User{HomeDir: home}}
+	m := NewSSHKeygenModule()
+	if _, err := m.Plan(context.Background(), sys, &types.Config{KeygenType: "ecdsa"}); err == nil {
+		t.Fatal("Plan accepted an unsupported key type")
+	}
+	dir := filepath.Join(home, ".ssh")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(home, "other.pub"), filepath.Join(dir, "id_ed25519.pub")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Plan(context.Background(), sys, &types.Config{KeygenOverwrite: true}); err == nil {
+		t.Fatal("Plan accepted a symlink at the public key path")
+	}
+}
