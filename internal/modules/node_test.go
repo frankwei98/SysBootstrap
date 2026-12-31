@@ -110,6 +110,8 @@ func TestAIModuleRunCancellationStopsActiveInstallAndDoesNotStartNextTool(t *tes
 
 	originalRun := runAIShellForContext
 	originalCommandExists := nvmCommandExistsForAI
+	originalToolWorks := aiToolWorksForCheck
+	aiToolWorksForCheck = func(context.Context, *system.Context, string) bool { return false }
 	var scripts []string
 	runAIShellForContext = func(commandCtx context.Context, _ *system.Context, script string) (*system.Result, error) {
 		scripts = append(scripts, script)
@@ -129,6 +131,7 @@ done
 	t.Cleanup(func() {
 		runAIShellForContext = originalRun
 		nvmCommandExistsForAI = originalCommandExists
+		aiToolWorksForCheck = originalToolWorks
 	})
 
 	log, err := logging.New(true)
@@ -433,6 +436,7 @@ func TestRequestedAIToolsHonorsNilAndExplicitEmptySelection(t *testing.T) {
 
 func TestAIModuleCheckRequiresNode(t *testing.T) {
 	t.Setenv("NVM_DIR", filepath.Join(t.TempDir(), ".nvm"))
+	setupAICheckStubs(t, nil, nil)
 
 	m := NewAIModule()
 	result := m.Check(context.Background(), &system.Context{}, &types.Config{})
@@ -911,5 +915,48 @@ func TestInstallVerifiedBunKeepsExistingBinaryOnVerificationFailure(t *testing.T
 	entries, err := os.ReadDir(filepath.Dir(path))
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("staging files remain: %v, %v", entries, err)
+	}
+}
+
+func TestAIModuleIndependentlyInstalledToolsNeedNoNvm(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("NVM_DIR", filepath.Join(home, ".nvm"))
+	setupAICheckStubs(t, nil, map[string]bool{"claude": true, "codex": true})
+	ctx := context.Background()
+	sys := &system.Context{CurrentUser: &user.User{HomeDir: home}}
+	cfg := &types.Config{}
+	module := NewAIModule()
+	if check := module.Check(ctx, sys, cfg); !check.Satisfied {
+		t.Fatalf("Check = %+v", check)
+	}
+	if steps, err := module.Plan(ctx, sys, cfg); err != nil || len(steps) != 0 {
+		t.Fatalf("Plan = %v, %v, want an empty plan", steps, err)
+	}
+}
+
+func TestAIModuleRunInstallsOnlyMissingRequestedTool(t *testing.T) {
+	home := t.TempDir()
+	writeFakeNvmScript(t, home)
+	setupAICheckStubs(t, map[string]bool{"node": true}, map[string]bool{"claude": true})
+	originalRun := runAIShellForContext
+	t.Cleanup(func() { runAIShellForContext = originalRun })
+	var scripts []string
+	runAIShellForContext = func(_ context.Context, _ *system.Context, script string) (*system.Result, error) {
+		scripts = append(scripts, script)
+		return &system.Result{}, nil
+	}
+	log, err := logging.New(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+
+	sys := &system.Context{CurrentUser: &user.User{HomeDir: home}}
+	if err := NewAIModule().Run(context.Background(), sys, &types.Config{}, log); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(scripts, "\n")
+	if strings.Contains(got, "@anthropic-ai/claude-code") || !strings.Contains(got, "npm install -g @openai/codex") {
+		t.Fatalf("unexpected install commands: %v", scripts)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/frankwei98/sys-bootstrap/internal/logging"
@@ -26,16 +27,15 @@ func (m *SSHKeygenModule) RequiresRoot() bool     { return false }
 func (m *SSHKeygenModule) Dependencies() []string { return nil }
 
 func (m *SSHKeygenModule) Check(ctx context.Context, sys *system.Context, cfg *types.Config) CheckResult {
-	home := system.TargetHomeDir(sys)
-	keyType := "ed25519"
-	overwrite := false
-	if cfg != nil {
-		if cfg.KeygenType != "" {
-			keyType = cfg.KeygenType
-		}
-		overwrite = cfg.KeygenOverwrite
+	keyType, err := requestedKeygenType(cfg)
+	if err != nil {
+		return CheckResult{Message: err.Error()}
 	}
-	keyFile := filepath.Join(home, ".ssh", "id_"+keyType)
+	keyFile, err := checkedKeygenPath(sys, keyType)
+	if err != nil {
+		return CheckResult{Message: err.Error()}
+	}
+	overwrite := cfg != nil && cfg.KeygenOverwrite
 	if _, err := os.Stat(keyFile); err == nil {
 		if overwrite {
 			return CheckResult{Satisfied: false, Message: fmt.Sprintf("%s key exists and overwrite was requested", keyType)}
@@ -52,11 +52,14 @@ func (m *SSHKeygenModule) Plan(ctx context.Context, sys *system.Context, cfg *ty
 	if cfg == nil {
 		return nil, nil
 	}
-	keyType := cfg.KeygenType
-	if keyType == "" {
-		keyType = "ed25519"
+	keyType, err := requestedKeygenType(cfg)
+	if err != nil {
+		return nil, err
 	}
-	keyFile := filepath.Join(system.TargetHomeDir(sys), ".ssh", "id_"+keyType)
+	keyFile, err := checkedKeygenPath(sys, keyType)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := os.Stat(keyFile); err == nil && !cfg.KeygenOverwrite {
 		if _, err := os.Stat(keyFile + ".pub"); err == nil {
 			return nil, nil
@@ -73,28 +76,34 @@ func (m *SSHKeygenModule) Plan(ctx context.Context, sys *system.Context, cfg *ty
 }
 
 func (m *SSHKeygenModule) Run(ctx context.Context, sys *system.Context, cfg *types.Config, log *logging.Logger) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !sshKeygenCommandExistsFn("ssh-keygen") {
 		return fmt.Errorf("ssh-keygen is required; install openssh-client (for example: sudo apt-get install openssh-client)")
 	}
 
-	keyType := cfg.KeygenType
-	if keyType == "" {
-		keyType = "ed25519"
+	if cfg == nil {
+		cfg = &types.Config{}
 	}
-
-	home := system.TargetHomeDir(sys)
-	sshDir := filepath.Join(home, ".ssh")
-	keyFile := filepath.Join(sshDir, "id_"+keyType)
-
+	keyType, err := requestedKeygenType(cfg)
+	if err != nil {
+		return err
+	}
+	keyFile, err := checkedKeygenPath(sys, keyType)
+	if err != nil {
+		return err
+	}
+	sshDir := filepath.Dir(keyFile)
 	if sys != nil && sys.InvokingUser != nil {
-		if res, err := system.RunAsUserWithInput(sys, "", "mkdir", "-p", sshDir); err != nil || res.ExitCode != 0 {
-			return system.FormatCommandError("failed to create .ssh directory", res, err)
+		if res, err := system.RunAsUserWithInputContext(ctx, sys, "", "mkdir", "-p", "--", sshDir); err != nil || res == nil || res.ExitCode != 0 {
+			return formatCommandErrorForContext(ctx, "failed to create .ssh directory", res, err)
 		}
-		if res, err := system.RunAsUserWithInput(sys, "", "chmod", "700", sshDir); err != nil || res.ExitCode != 0 {
-			return system.FormatCommandError("failed to set .ssh permissions", res, err)
-		}
-	} else {
-		os.MkdirAll(sshDir, 0o700)
+	} else if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		return fmt.Errorf("failed to create .ssh directory: %w", err)
+	}
+	if err := chmodKeygenPath(ctx, sys, sshDir, 0o700); err != nil {
+		return err
 	}
 
 	// Check if key already exists
@@ -151,23 +160,21 @@ func (m *SSHKeygenModule) Run(ctx context.Context, sys *system.Context, cfg *typ
 	}
 
 	// When overwriting, pipe "y" to confirm
-	var res *system.Result
-	var err error
+	input := ""
 	if cfg.KeygenOverwrite {
-		res, err = system.RunAsUserWithInput(sys, "y\n", "ssh-keygen", args...)
-	} else {
-		res, err = system.RunAsUserWithInput(sys, "", "ssh-keygen", args...)
+		input = "y\n"
 	}
-	if err != nil || res.ExitCode != 0 {
-		return system.FormatCommandError("ssh-keygen failed", res, err)
+	if res, err := system.RunAsUserWithInputContext(ctx, sys, input, "ssh-keygen", args...); err != nil || res == nil || res.ExitCode != 0 {
+		return formatCommandErrorForContext(ctx, "ssh-keygen failed", res, err)
 	}
-
-	if sys != nil && sys.InvokingUser != nil {
-		system.RunAsUserWithInput(sys, "", "chmod", "600", keyFile)
-		system.RunAsUserWithInput(sys, "", "chmod", "644", keyFile+".pub")
-	} else {
-		os.Chmod(keyFile, 0o600)
-		os.Chmod(keyFile+".pub", 0o644)
+	if _, err := checkedKeygenPath(sys, keyType); err != nil {
+		return err
+	}
+	if err := chmodKeygenPath(ctx, sys, keyFile, 0o600); err != nil {
+		return err
+	}
+	if err := chmodKeygenPath(ctx, sys, keyFile+".pub", 0o644); err != nil {
+		return err
 	}
 
 	log.Success("SSH key generated:")
@@ -180,5 +187,53 @@ func (m *SSHKeygenModule) Run(ctx context.Context, sys *system.Context, cfg *typ
 		fmt.Println(string(pubContent))
 	}
 
+	return nil
+}
+
+func requestedKeygenType(cfg *types.Config) (string, error) {
+	if cfg == nil || cfg.KeygenType == "" {
+		return "ed25519", nil
+	}
+	switch cfg.KeygenType {
+	case "ed25519", "rsa":
+		return cfg.KeygenType, nil
+	default:
+		return "", fmt.Errorf("invalid SSH key type %q: use ed25519 or rsa", cfg.KeygenType)
+	}
+}
+
+func checkedKeygenPath(sys *system.Context, keyType string) (string, error) {
+	home := system.TargetHomeDir(sys)
+	if home == "" {
+		return "", fmt.Errorf("cannot determine target home directory for SSH key generation")
+	}
+	path := filepath.Join(home, ".ssh", "id_"+keyType)
+	for _, keyPath := range []string{path, path + ".pub"} {
+		if err := system.RejectSymlinkPathBelow(home, keyPath); err != nil {
+			return "", fmt.Errorf("refusing unsafe SSH key path: %w", err)
+		}
+		if info, err := os.Lstat(keyPath); err == nil && !info.Mode().IsRegular() {
+			return "", fmt.Errorf("refusing non-regular SSH key path %s", keyPath)
+		} else if err != nil && !os.IsNotExist(err) {
+			return "", fmt.Errorf("inspect SSH key path %s: %w", keyPath, err)
+		}
+	}
+	return path, nil
+}
+
+func chmodKeygenPath(ctx context.Context, sys *system.Context, path string, mode os.FileMode) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if sys != nil && sys.InvokingUser != nil {
+		res, err := system.RunAsUserWithInputContext(ctx, sys, "", "chmod", strconv.FormatUint(uint64(mode), 8), "--", path)
+		if err != nil || res == nil || res.ExitCode != 0 {
+			return formatCommandErrorForContext(ctx, "failed to set permissions on "+path, res, err)
+		}
+		return nil
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		return fmt.Errorf("failed to set permissions on %s: %w", path, err)
+	}
 	return nil
 }
