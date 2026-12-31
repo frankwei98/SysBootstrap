@@ -1363,6 +1363,16 @@ case "$1" in
     exit 3
     ;;
   show)
+    case "$3" in
+    --property=Accept)
+      printf 'Accept=no\nTriggers=ssh.service\n'
+      exit 0
+      ;;
+    --property=KillMode)
+      echo process
+      exit 0
+      ;;
+    esac
     for file in "$SYSBOOTSTRAP_TEST_DROPIN" "$SYSBOOTSTRAP_TEST_SSHD_CONFIG"; do
       [ -f "$file" ] || continue
       awk 'BEGIN { IGNORECASE=1 } /^[[:space:]]*#/ { next } tolower($1) == "port" { print $2 }' "$file"
@@ -1877,27 +1887,86 @@ func TestVerifyOnlyEffectivePortsRejectsAdditionalListener(t *testing.T) {
 	}
 }
 
-func TestReloadSSHSocketActivationUsesDaemonReloadAndSocketRestart(t *testing.T) {
+func TestReloadSSHSocketActivationReplacesListenerAndServiceTogether(t *testing.T) {
 	origPath := os.Getenv("PATH")
 	t.Cleanup(func() { _ = os.Setenv("PATH", origPath) })
 	tempBin := t.TempDir()
 	logFile := filepath.Join(t.TempDir(), "systemctl.log")
 	writeFakeCommand(t, tempBin, "systemctl", `#!/bin/sh
 echo "$*" >> "$SYSBOOTSTRAP_TEST_LOG"
-exit 0
+case "$*" in
+  'show ssh.socket --property=Accept --property=Triggers')
+    printf 'Accept=no\nTriggers=openssh.service\n'
+    ;;
+  'show openssh.service --property=KillMode --value')
+    echo process
+    ;;
+esac
 `)
 	t.Setenv("SYSBOOTSTRAP_TEST_LOG", logFile)
 	t.Setenv("PATH", tempBin+":"+origPath)
 
-	if err := reloadSSH(sshReloadTarget{unit: "ssh.socket", socketActivated: true}); err != nil {
+	if err := reloadSSH(context.Background(), sshReloadTarget{unit: "ssh.socket", socketActivated: true}); err != nil {
 		t.Fatalf("reloadSSH failed: %v", err)
 	}
 	content, err := os.ReadFile(logFile)
 	if err != nil {
 		t.Fatalf("read systemctl log: %v", err)
 	}
-	if got := string(content); !strings.Contains(got, "daemon-reload") || !strings.Contains(got, "restart ssh.socket") {
-		t.Fatalf("socket activation reload sequence was incomplete:\n%s", got)
+	want := "daemon-reload\nshow ssh.socket --property=Accept --property=Triggers\nshow openssh.service --property=KillMode --value\nstop ssh.socket openssh.service\nstart ssh.socket\n"
+	if string(content) != want {
+		t.Fatalf("socket activation reload sequence:\n%s\nwant:\n%s", content, want)
+	}
+}
+
+func TestReloadSSHSocketActivationReportsServiceErrors(t *testing.T) {
+	tempBin := t.TempDir()
+	writeFakeCommand(t, tempBin, "systemctl", `#!/bin/sh
+case "$1" in
+  show)
+    if [ "$2" = "ssh.socket" ]; then
+      printf 'Accept=no\nTriggers=ssh.service\n'
+    else
+      echo process
+    fi
+    ;;
+  start)
+    echo "Failed to listen on SSH socket" >&2
+    exit 1
+    ;;
+esac
+`)
+	t.Setenv("PATH", tempBin+":"+os.Getenv("PATH"))
+	err := reloadSSH(context.Background(), sshReloadTarget{unit: "ssh.socket", socketActivated: true})
+	if err == nil || !strings.Contains(err.Error(), "Failed to listen on SSH socket") {
+		t.Fatalf("reload error = %v, want systemctl stderr", err)
+	}
+}
+
+func TestVerifySSHSocketListenersRefreshesUnitProperties(t *testing.T) {
+	tempBin := t.TempDir()
+	t.Setenv("PATH", tempBin+":"+os.Getenv("PATH"))
+	t.Setenv("SYSBOOTSTRAP_TEST_MARKER", filepath.Join(t.TempDir(), "seen"))
+	writeFakeCommand(t, tempBin, "systemctl", `#!/bin/sh
+case "$1" in
+  is-active) echo active ;;
+  show)
+    if [ -e "$SYSBOOTSTRAP_TEST_MARKER" ]; then
+      echo "0.0.0.0:22122 (Stream)"
+    else
+      touch "$SYSBOOTSTRAP_TEST_MARKER"
+      echo "0.0.0.0:22 (Stream)"
+    fi
+    ;;
+esac
+`)
+	writeFakeCommand(t, tempBin, "ss", `#!/bin/sh
+echo 'LISTEN 0 4096 0.0.0.0:22122 0.0.0.0:* users:(("systemd",pid=1,fd=51))'
+`)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := verifyOnlyListeningPorts(ctx, []int{22122}, sshReloadTarget{unit: "ssh.socket", socketActivated: true}); err != nil {
+		t.Fatalf("socket listener did not converge: %v", err)
 	}
 }
 

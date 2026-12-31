@@ -140,7 +140,11 @@ func detectSSHDServiceName() string {
 // activation is usable while the socket is active even though ssh.service is
 // intentionally disabled on Ubuntu 22.10+.
 func systemdUnitActive(unit string) bool {
-	res, err := system.Run("systemctl", "is-active", unit)
+	return systemdUnitActiveContext(context.Background(), unit)
+}
+
+func systemdUnitActiveContext(ctx context.Context, unit string) bool {
+	res, err := system.RunWithContext(ctx, "systemctl", "is-active", unit)
 	return err == nil && res != nil && res.ExitCode == 0 && strings.TrimSpace(res.Stdout) == "active"
 }
 
@@ -493,7 +497,6 @@ func waitForSSHListeningPorts(ctx context.Context, wanted []int, requireExact bo
 	for _, port := range wanted {
 		wantedSet[port] = true
 	}
-	socketPorts := activeSSHSocketListeningPorts(target)
 	var lastListening map[int]bool
 	for {
 		if err := opCtx.Err(); err != nil {
@@ -506,7 +509,7 @@ func waitForSSHListeningPorts(ctx context.Context, wanted []int, requireExact bo
 			}
 			return fmt.Errorf("cannot inspect listening TCP ports: %v (%s)", err, resultStderr(res))
 		}
-		lastListening = parseSSHListeningPorts(res.Stdout, socketPorts)
+		lastListening = parseSSHListeningPorts(res.Stdout, activeSSHSocketListeningPorts(opCtx, target))
 		allListening := len(wantedSet) > 0
 		for port := range wantedSet {
 			if !lastListening[port] {
@@ -551,12 +554,12 @@ func sshListeningPortsMatchExactly(observed, wanted map[int]bool) bool {
 	return true
 }
 
-func activeSSHSocketListeningPorts(target sshReloadTarget) map[int]bool {
+func activeSSHSocketListeningPorts(ctx context.Context, target sshReloadTarget) map[int]bool {
 	ports := make(map[int]bool)
-	if !target.socketActivated || (target.unit != "ssh.socket" && target.unit != "sshd.socket") || !systemdUnitActive(target.unit) {
+	if !target.socketActivated || !systemdUnitActiveContext(ctx, target.unit) {
 		return ports
 	}
-	res, err := system.Run("systemctl", "show", target.unit, "--property=Listen", "--value")
+	res, err := system.RunWithContext(ctx, "systemctl", "show", target.unit, "--property=Listen", "--value")
 	if err != nil || res == nil || res.ExitCode != 0 {
 		return ports
 	}
@@ -665,20 +668,64 @@ func ensureSSHDRunDir() error {
 }
 
 // reloadSSH applies an SSH configuration through the active activation path.
-// Socket-activated Ubuntu systems need daemon-reload so the sshd socket
-// generator sees sshd_config.d changes, followed by a socket restart.
-func reloadSSH(target sshReloadTarget) error {
+func reloadSSH(ctx context.Context, target sshReloadTarget) error {
 	if target.socketActivated {
-		if res, err := system.Run("systemctl", "daemon-reload"); err != nil || res == nil || res.ExitCode != 0 {
-			return fmt.Errorf("failed to reload systemd units for %s: %v", target.unit, err)
+		// daemon-reload runs the Ubuntu generator. For Accept=no, stop the
+		// listener and its service together so a concurrent connection cannot
+		// reactivate sshd between stopping it and replacing the listener.
+		if err := sshSystemctl(ctx, "daemon-reload"); err != nil {
+			return err
 		}
-		if res, err := system.Run("systemctl", "restart", target.unit); err != nil || res == nil || res.ExitCode != 0 {
-			return fmt.Errorf("failed to restart %s: %v", target.unit, err)
+		service, err := sshSocketService(ctx, target.unit)
+		if err != nil {
+			return err
 		}
-		return nil
+		if service == "" {
+			return sshSystemctl(ctx, "restart", target.unit)
+		}
+		if err := sshSystemctl(ctx, "stop", target.unit, service); err != nil {
+			return err
+		}
+		return sshSystemctl(ctx, "start", target.unit)
 	}
-	if res, err := system.Run("systemctl", "reload-or-restart", target.unit); err != nil || res == nil || res.ExitCode != 0 {
-		return fmt.Errorf("failed to reload %s: %v", target.unit, err)
+	return sshSystemctl(ctx, "reload-or-restart", target.unit)
+}
+
+func sshSocketService(ctx context.Context, socket string) (string, error) {
+	res, err := system.RunWithContext(ctx, "systemctl", "show", socket, "--property=Accept", "--property=Triggers")
+	if err != nil || res == nil || res.ExitCode != 0 {
+		return "", system.FormatCommandError("inspect socket activation for "+socket, res, err)
+	}
+	var accept, service string
+	for _, line := range strings.Split(res.Stdout, "\n") {
+		key, value, _ := strings.Cut(line, "=")
+		switch key {
+		case "Accept":
+			accept = value
+		case "Triggers":
+			service = value
+		}
+	}
+	if accept == "yes" {
+		return "", nil
+	}
+	if accept != "no" || len(strings.Fields(service)) != 1 || !strings.HasSuffix(service, ".service") {
+		return "", fmt.Errorf("cannot identify the service activated by %s", socket)
+	}
+	res, err = system.RunWithContext(ctx, "systemctl", "show", service, "--property=KillMode", "--value")
+	if err != nil || res == nil || res.ExitCode != 0 {
+		return "", system.FormatCommandError("inspect session preservation for "+service, res, err)
+	}
+	if mode := strings.TrimSpace(res.Stdout); mode != "process" {
+		return "", fmt.Errorf("cannot safely stop %s with KillMode=%q; established SSH sessions could be terminated", service, mode)
+	}
+	return service, nil
+}
+
+func sshSystemctl(ctx context.Context, args ...string) error {
+	res, err := system.RunWithContext(ctx, "systemctl", args...)
+	if err != nil || res == nil || res.ExitCode != 0 {
+		return system.FormatCommandError("systemctl "+strings.Join(args, " "), res, err)
 	}
 	return nil
 }
@@ -771,7 +818,7 @@ func prepareSSHPhase(ctx context.Context, sys *system.Context, cfg *types.Config
 
 	// Reload sshd
 	log.Infof("Reloading SSH activation unit: %s...", j.reloadTarget.unit)
-	if err := reloadSSH(j.reloadTarget); err != nil {
+	if err := reloadSSH(ctx, j.reloadTarget); err != nil {
 		return fmt.Errorf("SSH service reload failed: %w", err)
 	}
 	if err := verifyListeningPorts(ctx, preparePorts, j.reloadTarget); err != nil {
@@ -836,7 +883,7 @@ func finalizeSSHPhase(ctx context.Context, sys *system.Context, cfg *types.Confi
 
 	// Reload
 	log.Infof("Reloading SSH activation unit: %s...", j.reloadTarget.unit)
-	if err := reloadSSH(j.reloadTarget); err != nil {
+	if err := reloadSSH(ctx, j.reloadTarget); err != nil {
 		return fmt.Errorf("SSH service reload failed during finalization: %w", err)
 	}
 	if err := verifyOnlyListeningPorts(ctx, []int{port}, j.reloadTarget); err != nil {
@@ -1013,7 +1060,7 @@ func rollbackPrepare(ctx context.Context, j *sshTransactionJournal) error {
 	// Reload sshd to restore effective config
 	if err := runSSHDValidate("-t"); err != nil {
 		rollbackErrs = append(rollbackErrs, fmt.Errorf("validate restored sshd config: %w", err))
-	} else if err := reloadSSH(j.reloadTarget); err != nil {
+	} else if err := reloadSSH(cleanupCtx, j.reloadTarget); err != nil {
 		rollbackErrs = append(rollbackErrs, fmt.Errorf("reload restored sshd config: %w", err))
 	} else if len(j.oldPorts) > 0 {
 		if err := verifyOnlyEffectivePorts(cleanupCtx, j.oldPorts); err != nil {
