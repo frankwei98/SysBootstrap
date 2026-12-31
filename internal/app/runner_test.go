@@ -20,6 +20,7 @@ type runnerTestModule struct {
 	satisfied        bool
 	runWhenSatisfied bool
 	runCalled        bool
+	runCount         int
 	runErr           error
 	steps            []types.Step
 	warnings         []string
@@ -39,6 +40,7 @@ func (m *runnerTestModule) Check(context.Context, *system.Context, *types.Config
 }
 func (m *runnerTestModule) Run(context.Context, *system.Context, *types.Config, *logging.Logger) error {
 	m.runCalled = true
+	m.runCount++
 	return m.runErr
 }
 
@@ -164,6 +166,39 @@ func TestRunnerRunsSatisfiedModuleWithRecurringWork(t *testing.T) {
 	}
 	if !module.runCalled {
 		t.Fatal("satisfied module with recurring work must run")
+	}
+}
+
+func TestRunnerRunsRecurringDependencyOnlyWhenNeeded(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		satisfied bool
+		selected  []string
+		wantRuns  int
+	}{
+		{"ready dependency", true, []string{"docker"}, 0},
+		{"missing dependency", false, []string{"docker"}, 1},
+		{"ready explicit dependency", true, []string{"base", "docker"}, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			registry := modules.NewRegistry()
+			base := &runnerTestModule{
+				id: "base", satisfied: tt.satisfied, runWhenSatisfied: true,
+				steps: []types.Step{{Module: "base", Title: "Refresh packages"}},
+			}
+			target := &runnerTestModule{id: "docker", deps: []string{"base"}}
+			registry.Register(base)
+			registry.Register(target)
+			capture := newCapturedRunnerLog(t)
+
+			if err := NewRunner(registry, &system.Context{}, capture.log).Run(context.Background(), &types.Config{}, tt.selected); err != nil {
+				t.Fatal(err)
+			}
+			if base.runCount != tt.wantRuns || target.runCount != 1 {
+				t.Fatalf("base ran %d time(s), want %d, docker ran %d time(s), want 1", base.runCount, tt.wantRuns, target.runCount)
+			}
+			capture.Output()
+		})
 	}
 }
 

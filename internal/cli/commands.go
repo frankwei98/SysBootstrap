@@ -361,8 +361,7 @@ func ModuleCmd(ctx context.Context, registry *modules.Registry, moduleID string)
 	}
 
 	// Resolve one execution config before dependency checks. The same config is
-	// used for dependency inspection, dependency execution, target forms, and
-	// final execution so requested settings cannot drift between phases.
+	// used for dependency inspection, target forms, and execution so requested settings cannot drift between phases.
 	cfg := moduleDefaultConfig(moduleID, sys)
 	st, err := settings.Load()
 	if err != nil {
@@ -413,22 +412,6 @@ func ModuleCmd(ctx context.Context, registry *modules.Registry, moduleID string)
 		}
 		if !confirm {
 			return fmt.Errorf(i18n.T("module_cannot_run_without"), m.Name(), strings.Join(missing, ", "))
-		}
-		runner := app.NewRunner(registry, sys, log)
-		result, err := runner.RunWithResult(ctx, cfg, missing)
-		if err != nil {
-			return fmt.Errorf("dependency %s failed: %w", strings.Join(missing, ", "), err)
-		}
-		var failedDeps []string
-		for _, dep := range missing {
-			if result.ModuleFailed(dep) {
-				failedDeps = append(failedDeps, dep)
-			}
-		}
-		if len(failedDeps) > 0 {
-			log.SetModule(m.Name())
-			log.Warnf(i18n.T("runner_skipping_failed_dependencies"), m.Name(), failedDeps)
-			return fmt.Errorf("cannot run %s: %w", m.Name(), result.Err())
 		}
 	}
 
