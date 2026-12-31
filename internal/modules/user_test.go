@@ -529,3 +529,19 @@ func TestDescribeUserCheckForConfigNoUsername(t *testing.T) {
 		t.Fatalf("unexpected check message: %q", check.Message)
 	}
 }
+
+func TestPastedUserKeyMatchesExistingKeyWithDifferentComment(t *testing.T) {
+	home := t.TempDir()
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.Mkdir(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	key := "ssh-ed25519 " + testAuthorizedKeyPayload
+	if err := os.WriteFile(filepath.Join(sshDir, "authorized_keys"), []byte(key+" existing-comment\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &types.Config{NewUsername: "alice", UserAddKey: true, UserPublicKey: key + " pasted-comment"}
+	if desired := evaluateUserDesiredState(cfg, userState{Exists: true, HomeDir: home}); desired.NeedsSSHKey {
+		t.Fatal("an installed key with the same identity should satisfy the requested key")
+	}
+}
