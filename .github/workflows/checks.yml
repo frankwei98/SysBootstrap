@@ -28,5 +28,15 @@ jobs:
       - name: Run tests
         run: go test ./...
 
+      - name: Run tests with race detection
+        run: go test -race ./...
+
+      - name: Check installer shell scripts
+        run: |
+          bash -n scripts/install.sh
+          bash -n scripts/install_test.sh
+          shellcheck scripts/install.sh scripts/install_test.sh
+          bash scripts/install_test.sh
+
       - name: Build
         run: go build -o sys-bootstrap ./cmd/sys-bootstrap/
