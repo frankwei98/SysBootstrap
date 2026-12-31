@@ -307,13 +307,12 @@ neovim
 
 当前要求：
 
-- 不强制依赖 `ssh` 模块；若未显式配置 SSH 端口，则从现有系统 `sshd_config` 推断
-- 默认使用 `/etc/fail2ban/jail.local`
-- jail 配置跟随当前目标 SSH 端口
-- `plan` 预览中，若没有显式 SSH 目标端口，则 `fail2ban` 也按当前系统 SSH 端口推断，而不是固定跟随 `ssh` 模块默认值 `22122`
-- 支持 `maxretry`、`findtime`、`bantime`、`backend`、`ignoreip`
-- 执行前后校验 `fail2ban-client -d`
-- 已安装或已启用时保持幂等
+- 可独立于 `ssh` 模块运行。未显式指定 SSH 目标端口时，安装和预览优先通过 `sshd -T` 读取生效端口。若只能读取主 `sshd_config`，预览会提示可能遗漏 drop-in 配置。
+- 将 `sshd` jail 写入 `/etc/fail2ban/jail.d/99-sys-bootstrap.local`，保留管理员维护的配置。
+- 支持 `maxretry`、`findtime`、`bantime`、`backend`、`ignoreip`。
+- 变更服务前使用 `fail2ban-client -d` 校验磁盘配置。更新 jail 配置后，重启已运行的服务。
+- 变更服务后最多等待 10 秒，通过 `fail2ban-client status sshd` 确认运行中的 jail 可查询。服务变更或校验失败时，尝试恢复原有配置和服务状态。
+- 软件包、服务和托管 jail 均符合目标时跳过。
 
 ## 5. Huh 交互流程
 
