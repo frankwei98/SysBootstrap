@@ -287,7 +287,7 @@ func (s *sshManagedConfigPrefix) visit(path string) (bool, error) {
 		}
 		keyword := strings.ToLower(fields[0])
 		if keyword == "match" {
-			inMatch = true
+			inMatch = len(fields) < 2 || !strings.EqualFold(strings.Join(fields[1:], " "), "all")
 			continue
 		}
 		if inMatch {
@@ -316,6 +316,9 @@ func (s *sshManagedConfigPrefix) visit(path string) (bool, error) {
 }
 
 func (s *sshManagedConfigPrefix) include(pattern string) (bool, error) {
+	if strings.HasPrefix(pattern, "~") {
+		return false, fmt.Errorf("tilde-based SSH Include %q cannot be inspected safely", pattern)
+	}
 	if !filepath.IsAbs(pattern) {
 		pattern = filepath.Join(s.base, pattern)
 	}
@@ -337,17 +340,6 @@ func (s *sshManagedConfigPrefix) include(pattern string) (bool, error) {
 		}
 	}
 	return false, nil
-}
-
-// getEffectiveServiceState returns whether the service is currently active.
-func getEffectiveServiceState(svc string) (active bool, enabled bool) {
-	if res, err := system.Run("systemctl", "is-active", svc); err == nil && res != nil {
-		active = strings.TrimSpace(res.Stdout) == "active"
-	}
-	if res, err := system.Run("systemctl", "is-enabled", svc); err == nil && res != nil {
-		enabled = strings.TrimSpace(res.Stdout) == "enabled"
-	}
-	return
 }
 
 // writeManagedDropIn writes the tool's managed config section.
@@ -716,16 +708,12 @@ func readManagedPort() int {
 }
 
 // runSSHDValidate runs sshd -t or sshd -T to check configuration.
-func runSSHDValidate(tFlag string) error {
-	if err := ensureSSHDRunDir(); err != nil {
+func runSSHDValidate(ctx context.Context, tFlag string) error {
+	if err := ensureSSHDRunDirFn(); err != nil {
 		return err
 	}
-	if res, err := system.Run("sshd", tFlag); err != nil || res == nil || res.ExitCode != 0 {
-		detail := ""
-		if res != nil {
-			detail = res.Stderr
-		}
-		return fmt.Errorf("sshd %s failed: %s", tFlag, detail)
+	if res, err := system.RunWithContext(ctx, "sshd", tFlag, "-f", sshConfigPath); err != nil || res == nil || res.ExitCode != 0 {
+		return formatCommandErrorForContext(ctx, fmt.Sprintf("sshd %s failed", tFlag), res, err)
 	}
 	return nil
 }
@@ -816,18 +804,14 @@ func sshSystemctl(ctx context.Context, args ...string) error {
 
 // ufwAllowIfMissing checks if the UFW rule exists before adding it, to avoid
 // duplicate entries and track only the delta.
-func ufwAllowIfMissing(port int, log *logging.Logger) (added bool, err error) {
-	if res, err := system.Run("ufw", "status", "verbose"); err == nil && res != nil {
+func ufwAllowIfMissing(ctx context.Context, port int, log *logging.Logger) (added bool, err error) {
+	if res, err := system.RunWithContext(ctx, "ufw", "status", "verbose"); err == nil && res != nil && res.ExitCode == 0 {
 		if ufwStatusAllowsPort(res.Stdout, port) {
 			return false, nil // Already allowed
 		}
 	}
-	if res, err := system.Run("ufw", "allow", fmt.Sprintf("%d/tcp", port)); err != nil || res == nil || res.ExitCode != 0 {
-		detail := ""
-		if res != nil {
-			detail = res.Stderr
-		}
-		return false, fmt.Errorf("ufw allow %d/tcp failed: %s", port, detail)
+	if res, err := system.RunWithContext(ctx, "ufw", "allow", fmt.Sprintf("%d/tcp", port)); err != nil || res == nil || res.ExitCode != 0 {
+		return false, formatCommandErrorForContext(ctx, fmt.Sprintf("ufw allow %d/tcp failed", port), res, err)
 	}
 	return true, nil
 }
@@ -877,7 +861,7 @@ func prepareSSHPhase(ctx context.Context, sys *system.Context, cfg *types.Config
 
 	// Validate with sshd -t
 	log.Info("Validating managed SSH configuration...")
-	if err := runSSHDValidate("-t"); err != nil {
+	if err := runSSHDValidate(ctx, "-t"); err != nil {
 		return fmt.Errorf("managed sshd config validation failed: %w", err)
 	}
 	if err := verifyEffectivePorts(ctx, preparePorts); err != nil {
@@ -888,7 +872,7 @@ func prepareSSHPhase(ctx context.Context, sys *system.Context, cfg *types.Config
 	// UFW: allow new port if UFW is active and user requested it
 	if sys.HasUFW && sys.UFWActive && cfg.SSHAllowUFW {
 		log.Infof("Checking UFW for port %d...", port)
-		added, err := ufwAllowIfMissing(port, log)
+		added, err := ufwAllowIfMissing(ctx, port, log)
 		if err != nil {
 			return fmt.Errorf("UFW setup failed: %w", err)
 		}
@@ -951,7 +935,7 @@ func finalizeSSHPhase(ctx context.Context, sys *system.Context, cfg *types.Confi
 
 	// Validate
 	log.Info("Validating finalized SSH configuration...")
-	if err := runSSHDValidate("-t"); err != nil {
+	if err := runSSHDValidate(ctx, "-t"); err != nil {
 		return fmt.Errorf("finalized sshd config validation failed: %w", err)
 	}
 	if err := verifyEffectivePorts(ctx, []int{port}); err != nil {
@@ -997,12 +981,17 @@ func sshConfigPaths(configPath string) ([]string, error) {
 			return nil
 		}
 		seen[path] = true
-		if err := system.RejectSymlinkPath(path); err != nil {
-			return fmt.Errorf("refusing unsafe SSH config path %s: %w", path, err)
+		f, _, openErr := system.OpenExistingFileNoFollow(path)
+		if openErr != nil {
+			return fmt.Errorf("open SSH config %s: %w", path, openErr)
 		}
-		data, readErr := os.ReadFile(path)
+		data, readErr := io.ReadAll(f)
+		closeErr := f.Close()
 		if readErr != nil {
-			return readErr
+			return fmt.Errorf("read SSH config %s: %w", path, readErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("close SSH config %s: %w", path, closeErr)
 		}
 		paths = append(paths, path)
 		for lineNumber, line := range strings.Split(string(data), "\n") {
@@ -1014,12 +1003,15 @@ func sshConfigPaths(configPath string) ([]string, error) {
 				continue
 			}
 			for _, pattern := range fields[1:] {
+				if strings.HasPrefix(pattern, "~") {
+					return fmt.Errorf("tilde-based SSH Include %q in %s:%d cannot be inspected safely", pattern, path, lineNumber+1)
+				}
 				if !filepath.IsAbs(pattern) {
 					// OpenSSH resolves relative sshd_config Include paths from
 					// the server configuration directory, including nested ones.
 					pattern = filepath.Join(includeBase, pattern)
 				}
-				matches, globErr := filepath.Glob(pattern)
+				matches, globErr := openSSHGlob(pattern)
 				if globErr != nil {
 					return fmt.Errorf("expand Include pattern %q in %s:%d: %w", pattern, path, lineNumber+1, globErr)
 				}
@@ -1142,7 +1134,7 @@ func rollbackPrepare(ctx context.Context, j *sshTransactionJournal) error {
 	}
 
 	// Reload sshd to restore effective config
-	if err := runSSHDValidate("-t"); err != nil {
+	if err := runSSHDValidate(cleanupCtx, "-t"); err != nil {
 		rollbackErrs = append(rollbackErrs, fmt.Errorf("validate restored sshd config: %w", err))
 	} else if err := reloadSSH(cleanupCtx, j.reloadTarget); err != nil {
 		rollbackErrs = append(rollbackErrs, fmt.Errorf("reload restored sshd config: %w", err))
