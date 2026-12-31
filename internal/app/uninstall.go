@@ -25,6 +25,7 @@ type UninstallItem struct {
 	Name        string   // human-readable name
 	Description string   // what it is
 	Dirs        []string // absolute paths to delete (may be empty)
+	ManualDirs  []string // detected custom paths to leave for manual cleanup
 	PkgManager  string   // "pnpm", "npm", or ""
 	PkgName     string   // npm package name, e.g. "@anthropic-ai/claude-code"
 }
@@ -161,37 +162,33 @@ const (
 func ScanUninstallItems(homeDir string) []UninstallItem {
 	var items []UninstallItem
 
-	// 1. nvm / Node.js
-	nvmDir := userScopedEnvDir("NVM_DIR", homeDir, filepath.Join(homeDir, nvmUninstallDir))
-	if dirExists(nvmDir) {
-		items = append(items, UninstallItem{
-			ID:          "nvm",
-			Name:        "nvm / Node.js",
-			Description: i18n.T("uninstall_item_nvm_desc"),
-			Dirs:        []string{nvmDir},
-		})
-	}
-
-	// 2. bun
-	bunDir := userScopedEnvDir("BUN_INSTALL", homeDir, filepath.Join(homeDir, bunUninstallDir))
-	if dirExists(bunDir) {
-		items = append(items, UninstallItem{
-			ID:          "bun",
-			Name:        "bun",
-			Description: i18n.T("uninstall_item_bun_desc"),
-			Dirs:        []string{bunDir},
-		})
-	}
-
-	// 3. pnpm (user-level dirs)
-	pnpmDirs := pnpmUserDirs(homeDir)
-	if len(pnpmDirs) > 0 {
-		items = append(items, UninstallItem{
-			ID:          "pnpm",
-			Name:        "pnpm (user-level)",
-			Description: i18n.T("uninstall_item_pnpm_desc"),
-			Dirs:        pnpmDirs,
-		})
+	for _, tool := range []struct {
+		id, name, env, defaultDir string
+	}{
+		{"nvm", "nvm / Node.js", "NVM_DIR", nvmUninstallDir},
+		{"bun", "bun", "BUN_INSTALL", bunUninstallDir},
+		{"pnpm", "pnpm (user-level)", "PNPM_HOME", pnpmDataUninstallDir},
+	} {
+		defaultPath := filepath.Join(homeDir, tool.defaultDir)
+		item := UninstallItem{
+			ID: tool.id, Name: tool.name, Description: i18n.T("uninstall_item_" + tool.id + "_desc"),
+		}
+		if dirExists(defaultPath) {
+			item.Dirs = append(item.Dirs, defaultPath)
+		}
+		if tool.id == "pnpm" {
+			configDir := filepath.Join(homeDir, pnpmConfigUninstallDir)
+			if dirExists(configDir) {
+				item.Dirs = append(item.Dirs, configDir)
+			}
+		}
+		custom := userScopedEnvDir(tool.env, homeDir, defaultPath)
+		if !standardUninstallDir(homeDir, tool.id, custom) && dirExists(custom) {
+			item.ManualDirs = append(item.ManualDirs, custom)
+		}
+		if len(item.Dirs) > 0 || len(item.ManualDirs) > 0 {
+			items = append(items, item)
+		}
 	}
 
 	// 4-5. AI CLI: command presence controls whether the item is visible, but
@@ -228,25 +225,6 @@ func ScanUninstallItems(homeDir string) []UninstallItem {
 	}
 
 	return items
-}
-
-// pnpmUserDirs returns pnpm-related directories that exist under the user's home.
-func pnpmUserDirs(homeDir string) []string {
-	var dirs []string
-
-	// Primary: $PNPM_HOME or ~/.local/share/pnpm
-	pnpmHome := userScopedEnvDir("PNPM_HOME", homeDir, filepath.Join(homeDir, pnpmDataUninstallDir))
-	if dirExists(pnpmHome) {
-		dirs = append(dirs, pnpmHome)
-	}
-
-	// Also check ~/.config/pnpm
-	configDir := filepath.Join(homeDir, pnpmConfigUninstallDir)
-	if dirExists(configDir) && configDir != pnpmHome {
-		dirs = append(dirs, configDir)
-	}
-
-	return dirs
 }
 
 // userScopedEnvDir only honors an environment override when it stays inside
@@ -363,7 +341,7 @@ func parseGlobalPackageInventory(data []byte) (map[string]struct{}, error) {
 func FilterInstalledItems(items []UninstallItem) []UninstallItem {
 	var result []UninstallItem
 	for _, item := range items {
-		hasDir := len(item.Dirs) > 0
+		hasDir := len(item.Dirs) > 0 || len(item.ManualDirs) > 0
 		hasPkg := item.PkgName != ""
 		hasPkgManager := item.PkgManager != ""
 		if hasDir || hasPkg || hasPkgManager {
@@ -722,6 +700,9 @@ func ExecuteUninstall(ctx context.Context, plan UninstallPlan, homeDir string, d
 	}
 	// 1. Remove package manager packages
 	for _, item := range plan.Items {
+		for _, dir := range item.ManualDirs {
+			log.Warnf(i18n.T("uninstall_manual_dir"), dir)
+		}
 		if err := ctx.Err(); err != nil {
 			return joinContextError(err)
 		}
@@ -729,15 +710,12 @@ func ExecuteUninstall(ctx context.Context, plan UninstallPlan, homeDir string, d
 			continue
 		}
 
-		if item.PkgManager == "" {
+		cmd := buildPkgRemoveCmd(item.PkgManager, item.PkgName)
+		if cmd == "" {
 			log.Warnf(i18n.T("uninstall_cmd_skipped_no_pkgmgr"), item.Name, item.PkgName)
-			if !dryRun {
-				failures = append(failures, fmt.Errorf("cannot remove %s: no package manager available", item.PkgName))
-			}
+			failures = append(failures, fmt.Errorf("cannot remove %s: no supported package manager identified", item.PkgName))
 			continue
 		}
-
-		cmd := buildPkgRemoveCmd(item.PkgManager, item.PkgName)
 		if dryRun {
 			log.Infof(i18n.T("uninstall_dry_run_cmd"), cmd)
 			continue
@@ -815,9 +793,10 @@ func ExecuteUninstall(ctx context.Context, plan UninstallPlan, homeDir string, d
 func PrintUserInfo(info *UserInfo) {
 	fmt.Println(i18n.Tf("uninstall_user_info", info.Username, info.UID, info.HomeDir))
 	if info.IsRoot {
-		fmt.Println(i18n.T("uninstall_root_warning"))
 		if info.SudoUser != "" && info.SudoUser != "root" {
-			fmt.Println(i18n.Tf("uninstall_sudo_user_info", info.SudoUser))
+			fmt.Println(i18n.Tf("uninstall_sudo_user_info", info.SudoUser, info.HomeDir))
+		} else {
+			fmt.Println(i18n.T("uninstall_root_warning"))
 		}
 	}
 }

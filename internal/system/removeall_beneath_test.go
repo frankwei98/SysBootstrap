@@ -142,3 +142,25 @@ func TestOpenPinnedRemovalDirRejectsAncestorSwapAfterResolution(t *testing.T) {
 		t.Fatal("opening a resolved base followed a swapped ancestor symlink")
 	}
 }
+
+func TestRemoveAllBeneathRemovesOwnedReadOnlySubdirectory(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "tool")
+	cache := filepath.Join(target, "cache")
+	if err := os.MkdirAll(cache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cache, "data"), []byte("cache"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cache, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(cache, 0o755) })
+	if err := RemoveAllBeneath(base, target); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("expected target to be removed, got %v", err)
+	}
+}

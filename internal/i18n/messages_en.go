@@ -158,8 +158,9 @@ var enMessages = map[string]string{
 	// uninstall
 	"usage_uninstall":                 "  uninstall     Uninstall user-level software\n",
 	"uninstall_user_info":             "User: %s  UID: %s  Home: %s",
-	"uninstall_root_warning":          "⚠ Running as root/sudo — uninstall target is the current effective user's home (typically /root).",
-	"uninstall_sudo_user_info":        "SUDO_USER=%s detected, but uninstall target remains the current effective user's home.",
+	"uninstall_root_warning":          "Running as root; uninstall targets the root account home shown above.",
+	"uninstall_sudo_user_info":        "Running via sudo for %s; uninstall targets %s.",
+	"uninstall_manual_dir":            "Custom directory requires manual cleanup: %s",
 	"uninstall_plan_title":            "Uninstall Plan:",
 	"uninstall_plan_dirs":             "Directories to delete:",
 	"uninstall_plan_cmds":             "Commands to run:",

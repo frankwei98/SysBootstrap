@@ -1045,86 +1045,6 @@ func TestDetectRCFiles_IncludesProfile(t *testing.T) {
 	}
 }
 
-// --- pnpmUserDirs tests ---
-
-func TestPnpmUserDirs_PrimaryOnly(t *testing.T) {
-	home := t.TempDir()
-	pnpmDir := filepath.Join(home, ".local", "share", "pnpm")
-	os.MkdirAll(pnpmDir, 0o755)
-
-	// Clear PNPM_HOME to test default behavior
-	t.Setenv("PNPM_HOME", "")
-
-	dirs := pnpmUserDirs(home)
-	if len(dirs) != 1 {
-		t.Errorf("expected 1 dir, got %d", len(dirs))
-	}
-	if dirs[0] != pnpmDir {
-		t.Errorf("dir = %s, want %s", dirs[0], pnpmDir)
-	}
-}
-
-func TestPnpmUserDirs_ConfigOnly(t *testing.T) {
-	home := t.TempDir()
-	configDir := filepath.Join(home, ".config", "pnpm")
-	os.MkdirAll(configDir, 0o755)
-
-	// Clear PNPM_HOME to test default behavior
-	t.Setenv("PNPM_HOME", "")
-
-	dirs := pnpmUserDirs(home)
-	if len(dirs) != 1 {
-		t.Errorf("expected 1 dir, got %d", len(dirs))
-	}
-	if dirs[0] != configDir {
-		t.Errorf("dir = %s, want %s", dirs[0], configDir)
-	}
-}
-
-func TestPnpmUserDirs_Both(t *testing.T) {
-	home := t.TempDir()
-	pnpmDir := filepath.Join(home, ".local", "share", "pnpm")
-	configDir := filepath.Join(home, ".config", "pnpm")
-	os.MkdirAll(pnpmDir, 0o755)
-	os.MkdirAll(configDir, 0o755)
-
-	// Clear PNPM_HOME to test default behavior
-	t.Setenv("PNPM_HOME", "")
-
-	dirs := pnpmUserDirs(home)
-	if len(dirs) != 2 {
-		t.Errorf("expected 2 dirs, got %d", len(dirs))
-	}
-}
-
-func TestPnpmUserDirs_Neither(t *testing.T) {
-	home := t.TempDir()
-
-	// Clear PNPM_HOME to test default behavior
-	t.Setenv("PNPM_HOME", "")
-
-	dirs := pnpmUserDirs(home)
-	if len(dirs) != 0 {
-		t.Errorf("expected 0 dirs, got %d", len(dirs))
-	}
-}
-
-func TestPnpmUserDirs_PnpmHomeEnv(t *testing.T) {
-	home := t.TempDir()
-	customDir := filepath.Join(home, "custom-pnpm")
-	os.MkdirAll(customDir, 0o755)
-
-	t.Setenv("PNPM_HOME", customDir)
-
-	dirs := pnpmUserDirs(home)
-	if len(dirs) != 1 {
-		t.Errorf("expected 1 dir, got %d", len(dirs))
-	}
-	if dirs[0] != customDir {
-		t.Errorf("dir = %s, want %s", dirs[0], customDir)
-	}
-}
-
 // --- copyFile tests ---
 
 func TestCopyFile_CreatesBackup(t *testing.T) {
@@ -1169,7 +1089,7 @@ func TestScanUninstallItems_NothingInstalled(t *testing.T) {
 
 // --- ExecuteUninstall tests ---
 
-func TestUninstallRejectsSharedEnvironmentDirectories(t *testing.T) {
+func TestUninstallSkipsSharedEnvironmentDirectories(t *testing.T) {
 	for _, env := range []string{"PNPM_HOME", "NVM_DIR", "BUN_INSTALL"} {
 		t.Run(env, func(t *testing.T) {
 			home := t.TempDir()
@@ -1183,12 +1103,18 @@ func TestUninstallRejectsSharedEnvironmentDirectories(t *testing.T) {
 			}
 			t.Setenv(env, shared)
 			t.Setenv("PATH", "/usr/bin:/bin")
+			standard := filepath.Join(home, ".nvm")
+			if err := os.Mkdir(standard, 0o755); err != nil {
+				t.Fatal(err)
+			}
 			plan := BuildUninstallPlan(ScanUninstallItems(home), home)
 			for _, dryRun := range []bool{true, false} {
-				err := ExecuteUninstall(context.Background(), plan, home, dryRun, createTestLogger(t))
-				if err == nil || !strings.Contains(err.Error(), "unsafe uninstall path "+shared) {
-					t.Fatalf("dryRun=%v: expected rejection of shared directory, got %v", dryRun, err)
+				if err := ExecuteUninstall(context.Background(), plan, home, dryRun, createTestLogger(t)); err != nil {
+					t.Fatalf("dryRun=%v: %v", dryRun, err)
 				}
+			}
+			if _, err := os.Stat(standard); !os.IsNotExist(err) {
+				t.Fatalf("standard directory was not removed: %v", err)
 			}
 			if data, err := os.ReadFile(keep); err != nil || string(data) != "keep" {
 				t.Fatalf("unrelated data modified: %q, %v", data, err)
@@ -1365,9 +1291,11 @@ func TestExecuteUninstall_SkipsPkgRemovalWhenPkgManagerUnavailable(t *testing.T)
 	}
 
 	log := createTestLogger(t)
-	err := ExecuteUninstall(context.Background(), plan, home, false, log)
-	if err == nil {
-		t.Fatal("expected missing package manager error")
+	for _, dryRun := range []bool{true, false} {
+		err := ExecuteUninstall(context.Background(), plan, home, dryRun, log)
+		if err == nil || !strings.Contains(err.Error(), "no supported package manager") {
+			t.Fatalf("dryRun=%v: expected missing package manager error, got %v", dryRun, err)
+		}
 	}
 }
 
