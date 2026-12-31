@@ -68,7 +68,7 @@ func (m *BaseModule) Plan(ctx context.Context, sys *system.Context, cfg *types.C
 		})
 	}
 	steps = append(steps,
-		types.Step{Module: "base", Title: "Run apt update & upgrade", Detail: "Update package lists and upgrade installed packages"},
+		types.Step{Module: "base", Title: "Run apt update & upgrade", Detail: "Update package lists and upgrade installed packages", RequiresAPT: true},
 	)
 	steps = append(steps, buildBasePackageSteps(missing)...)
 	return steps, nil

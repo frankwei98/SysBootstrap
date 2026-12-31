@@ -89,7 +89,7 @@ func GeneratePlan(ctx context.Context, sys *system.Context, cfg *types.Config, r
 
 	plan := &PlanResult{}
 	plan.SupportTier = string(sys.SupportTier())
-	plan.Checks = buildPlanChecks(sys)
+	requiresAPT := false
 	for _, id := range ordered {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -146,6 +146,7 @@ func GeneratePlan(ctx context.Context, sys *system.Context, cfg *types.Config, r
 				mp.Steps = append([]types.Step(nil), steps...)
 			}
 			for i := range mp.Steps {
+				requiresAPT = requiresAPT || mp.Steps[i].RequiresAPT
 				if mp.Steps[i].Status == "" {
 					mp.Steps[i].Status = "pending"
 				}
@@ -161,6 +162,7 @@ func GeneratePlan(ctx context.Context, sys *system.Context, cfg *types.Config, r
 		plan.Modules = append(plan.Modules, mp)
 	}
 
+	plan.Checks = buildPlanChecks(sys, requiresAPT)
 	pending := 0
 	satisfied := 0
 	notConfigured := 0
@@ -325,7 +327,7 @@ func FormatPlanJSON(plan *PlanResult) (string, error) {
 	return string(data), nil
 }
 
-func buildPlanChecks(sys *system.Context) []PlanCheck {
+func buildPlanChecks(sys *system.Context, requiresAPT bool) []PlanCheck {
 	if sys == nil {
 		return nil
 	}
@@ -342,11 +344,15 @@ func buildPlanChecks(sys *system.Context) []PlanCheck {
 		osStatus = "fatal"
 	}
 
+	aptStatus := status(sys.HasApt)
+	if requiresAPT {
+		aptStatus = fatalStatus(sys.HasApt)
+	}
 	checks := []PlanCheck{
 		{Name: "os", Status: osStatus, Detail: fmt.Sprintf("%s: %s %s", osTier, sys.OSID, sys.OSVersion)},
 		{Name: "arch", Status: fatalStatus(system.IsSupportedArchitecture(sys.Arch)), Detail: sys.Arch},
-		{Name: "apt-get", Status: fatalStatus(sys.HasApt), Detail: boolDetail(sys.HasApt, "available", "missing")},
-		{Name: "network", Status: fatalStatus(sys.HasNetwork), Detail: boolDetail(sys.HasNetwork, "dns ok", "dns failed")},
+		{Name: "apt-get", Status: aptStatus, Detail: boolDetail(sys.HasApt, "available", "missing")},
+		{Name: "network", Status: status(sys.HasNetwork), Detail: boolDetail(sys.HasNetwork, "deb.debian.org resolved", "deb.debian.org did not resolve")},
 	}
 
 	if sys.HasSystemd || sys.HasSSHDService {

@@ -301,7 +301,7 @@ func DoctorCmd() (*DoctorResult, error) {
 		{"Architecture", system.IsSupportedArchitecture(sys.Arch), sys.Arch, true},
 		{"Root", true, boolStr(sys.IsRoot, i18n.T("doctor_root_yes"), i18n.T("doctor_root_no")), false},
 		{"systemd", sys.HasSystemd, boolStr(sys.HasSystemd, i18n.T("doctor_systemd_yes"), i18n.T("doctor_systemd_no")), false},
-		{"apt-get", sys.HasApt, boolStr(sys.HasApt, i18n.T("doctor_apt_yes"), i18n.T("doctor_apt_no")), true},
+		{"apt-get", sys.HasApt, boolStr(sys.HasApt, i18n.T("doctor_apt_yes"), i18n.T("doctor_apt_no")), false},
 		{"bash", sys.HasBash, boolStr(sys.HasBash, i18n.T("doctor_bash_yes"), i18n.T("doctor_bash_no")), false},
 		{"curl", sys.HasCurl, boolStr(sys.HasCurl, i18n.T("doctor_curl_yes"), i18n.T("doctor_curl_no")), false},
 		{"network", sys.HasNetwork, boolStr(sys.HasNetwork, i18n.T("doctor_network_ok"), i18n.T("doctor_network_fail")), false},
