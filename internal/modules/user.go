@@ -626,14 +626,6 @@ func passwordlessSudoEnabled(username string) bool {
 	return strings.TrimSpace(string(content)) == expected
 }
 
-func userHomeDir(username string) string {
-	state, err := inspectUserStateFn(username)
-	if err == nil && state.HomeDir != "" {
-		return state.HomeDir
-	}
-	return filepath.Join("/home", username)
-}
-
 func authorizedKeysExists(home string) bool {
 	if strings.TrimSpace(home) == "" {
 		return false
