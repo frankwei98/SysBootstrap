@@ -384,6 +384,7 @@ run_full_provisioning() {
     rm_path=$(trusted_system_command rm) || die "Trusted rm is unavailable."
     # Clean up in the same sudo invocation so a long provisioning run does
     # not need another authentication prompt.
+    # shellcheck disable=SC2016
     run_with_tty "$sudo_path" -- "$bash_path" -p -c '
         set -eu
         stage_dir=$1
@@ -404,6 +405,8 @@ persist_settings() {
     mv_path=$(trusted_system_command mv) || die "Trusted mv is unavailable."
     rm_path=$(trusted_system_command rm) || die "Trusted rm is unavailable."
 
+    # Variables inside the script are expanded by the privileged shell.
+    # shellcheck disable=SC2016
     run_as_root "$bash_path" -p -c '
         set -eu
         config_dir=$1 lang_choice=$2 apt_mirror=$3

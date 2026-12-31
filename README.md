@@ -201,7 +201,7 @@ That keeps the tool simple while still making repeat usage less annoying.
 
 Recent real-machine validation notes:
 
-- [Fresh ARM64 VM Validation (2026-06-08)](/home/frank/SysBootstrap/docs/validation/2026-06-08-arm64-fresh-vm.md)
+- [Fresh ARM64 VM Validation (2026-06-08)](docs/validation/2026-06-08-arm64-fresh-vm.md)
 
 ## Building From Source
 
