@@ -834,14 +834,7 @@ func TestSyncExistingFail2banSSHDPortUpdatesConfigAndRestarts(t *testing.T) {
 		t.Fatalf("write managed jail: %v", err)
 	}
 
-	writeFakeCommand(t, tempBin, "dpkg", `#!/bin/sh
-case "$1" in
-  -s)
-    exit 0
-    ;;
-esac
-exit 0
-`)
+	writeFakeCommand(t, tempBin, "dpkg-query", "#!/bin/sh\necho installed\n")
 	writeFakeCommand(t, tempBin, "systemctl", `#!/bin/sh
 echo "systemctl $*" >> "$SYSBOOTSTRAP_TEST_LOG"
 case "$1" in
@@ -1113,7 +1106,7 @@ case "$1" in
 esac
 exit 0
 `)
-	writeFakeCommand(t, tempBin, "dpkg", "#!/bin/sh\nexit 1\n")
+	writeFakeCommand(t, tempBin, "dpkg-query", "#!/bin/sh\nexit 1\n")
 	t.Setenv("SYSBOOTSTRAP_TEST_DROPIN", managedSSHDropIn)
 	t.Setenv("SYSBOOTSTRAP_TEST_SSHD_CONFIG", sshConfigPath)
 	t.Setenv("SYSBOOTSTRAP_TEST_RELOAD_COUNT", filepath.Join(root, "reload-count"))

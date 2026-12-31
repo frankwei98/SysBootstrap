@@ -11,6 +11,39 @@ import (
 	"time"
 )
 
+func TestDpkgInstalledRequiresInstalledStatus(t *testing.T) {
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir)
+	query := `#!/bin/sh
+[ "$1" = "--show" ] &&
+[ "$2" = '--showformat=${db:Status-Status}' ] &&
+[ "$3" = "--" ] &&
+[ "$4" = "fail2ban" ] || exit 2
+printf '%s' "$TEST_DPKG_STATUS"
+exit "$TEST_DPKG_EXIT"
+`
+	if err := os.WriteFile(filepath.Join(binDir, "dpkg-query"), []byte(query), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		status   string
+		exitCode string
+		want     bool
+	}{
+		{"installed", "0", true},
+		{"config-files", "0", false},
+		{"unpacked", "0", false},
+		{"", "1", false},
+		{"installed", "1", false},
+	} {
+		t.Setenv("TEST_DPKG_STATUS", tt.status)
+		t.Setenv("TEST_DPKG_EXIT", tt.exitCode)
+		if got := DpkgInstalled("fail2ban"); got != tt.want {
+			t.Errorf("status %q, exit %s: DpkgInstalled = %v, want %v", tt.status, tt.exitCode, got, tt.want)
+		}
+	}
+}
+
 func TestRunInNvmShellForHomeContext_CancelsSubprocess(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
