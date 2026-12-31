@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -45,6 +46,9 @@ func main() {
 	}
 	if err := validateTopLevelArgs(args); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		if args[0] == "module" && len(args) == 1 {
+			fmt.Fprintf(os.Stderr, "Available modules: %v\n", registry.IDs())
+		}
 		os.Exit(1)
 	}
 
@@ -69,11 +73,6 @@ func main() {
 		}
 
 	case "module":
-		if len(args) < 2 {
-			fmt.Fprintf(os.Stderr, "%s\n", i18n.T("usage_module_need_id"))
-			fmt.Fprintf(os.Stderr, "Available modules: %v\n", registry.IDs())
-			os.Exit(1)
-		}
 		if err := cli.ModuleCmd(ctx, registry, args[1]); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
@@ -121,6 +120,9 @@ func validateTopLevelArgs(args []string) error {
 		}
 		return fmt.Errorf("plan accepts only --json")
 	case "module":
+		if len(args) == 1 {
+			return errors.New(i18n.T("usage_module_need_id"))
+		}
 		if len(args) != 2 {
 			return fmt.Errorf("module requires exactly one module ID")
 		}
@@ -196,15 +198,15 @@ func extractLangFlag(args []string) (string, []string) {
 }
 
 func printUsage() {
-	fmt.Fprintf(os.Stderr, i18n.T("usage_title"))
-	fmt.Fprintf(os.Stderr, i18n.T("usage_commands"))
-	fmt.Fprintf(os.Stderr, i18n.T("usage_run"))
-	fmt.Fprintf(os.Stderr, i18n.T("usage_plan"))
-	fmt.Fprintf(os.Stderr, i18n.T("usage_plan_json"))
-	fmt.Fprintf(os.Stderr, i18n.T("usage_doctor"))
-	fmt.Fprintf(os.Stderr, i18n.T("usage_module"))
-	fmt.Fprintf(os.Stderr, i18n.T("usage_uninstall"))
-	fmt.Fprintf(os.Stderr, i18n.T("usage_config"))
-	fmt.Fprintf(os.Stderr, i18n.T("usage_version"))
-	fmt.Fprintf(os.Stderr, i18n.T("usage_help"))
+	fmt.Fprint(os.Stderr, i18n.T("usage_title"))
+	fmt.Fprint(os.Stderr, i18n.T("usage_commands"))
+	fmt.Fprint(os.Stderr, i18n.T("usage_run"))
+	fmt.Fprint(os.Stderr, i18n.T("usage_plan"))
+	fmt.Fprint(os.Stderr, i18n.T("usage_plan_json"))
+	fmt.Fprint(os.Stderr, i18n.T("usage_doctor"))
+	fmt.Fprint(os.Stderr, i18n.T("usage_module"))
+	fmt.Fprint(os.Stderr, i18n.T("usage_uninstall"))
+	fmt.Fprint(os.Stderr, i18n.T("usage_config"))
+	fmt.Fprint(os.Stderr, i18n.T("usage_version"))
+	fmt.Fprint(os.Stderr, i18n.T("usage_help"))
 }
