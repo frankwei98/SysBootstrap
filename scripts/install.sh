@@ -23,6 +23,7 @@ CHECKSUM_PATH=""
 VERIFIED_SHA256=""
 ROOT_STAGE_DIR=""
 ROOT_STAGE_PATH=""
+CHILD_PID=""
 
 # Colors
 RED='\033[0;31m'
@@ -36,7 +37,7 @@ error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 die()     { error "$@"; exit 1; }
 
 has_tty() {
-    [[ -r /dev/tty && -w /dev/tty ]]
+    [[ -r /dev/tty && -w /dev/tty ]] && ( : < /dev/tty ) 2>/dev/null
 }
 
 current_euid() {
@@ -63,11 +64,36 @@ require_tty() {
 }
 
 run_with_tty() {
+    local env_path status=0
+    env_path=$(trusted_system_command env) || die "Trusted env is unavailable."
+    if "$env_path" --default-signal=INT,QUIT /bin/true 2>/dev/null; then
+        # Bash otherwise starts asynchronous jobs with SIGINT ignored.
+        if has_tty; then
+            "$env_path" --default-signal=INT,QUIT -- "$@" < /dev/tty &
+        else
+            "$env_path" --default-signal=INT,QUIT -- "$@" <&0 &
+        fi
+        CHILD_PID=$!
+        wait "$CHILD_PID" || status=$?
+        CHILD_PID=""
+        return "$status"
+    fi
+
     if has_tty; then
         "$@" < /dev/tty
         return
     fi
     "$@"
+}
+
+terminate_install() {
+    local signal="$1" status="$2"
+    trap '' HUP INT TERM
+    if [[ -n "$CHILD_PID" ]]; then
+        kill -s "$signal" "$CHILD_PID" 2>/dev/null || true
+        wait "$CHILD_PID" || true
+    fi
+    exit "$status"
 }
 
 shell_reload_command() {
@@ -129,6 +155,9 @@ init_download_paths() {
     local mktemp_path
     mktemp_path=$(trusted_system_command mktemp) || die "Trusted mktemp is unavailable."
     trap cleanup_download_dir EXIT
+    trap 'terminate_install HUP 129' HUP
+    trap 'terminate_install INT 130' INT
+    trap 'terminate_install TERM 143' TERM
     DOWNLOAD_DIR=$("$mktemp_path" -d "${tmp_base%/}/${BINARY}.XXXXXX") || die "Failed to create temporary download directory."
     DOWNLOAD_PATH="${DOWNLOAD_DIR}/${BINARY}"
     CHECKSUM_PATH="${DOWNLOAD_DIR}/${BINARY}.sha256"
@@ -366,12 +395,26 @@ run_full_provisioning() {
     # shellcheck disable=SC2016
     run_with_tty "$sudo_path" -- "$bash_path" -p -c '
         set -eu
-        stage_dir=$1
-        rm_path=$2
-        shift 2
+        stage_dir=$1 rm_path=$2 env_path=$3
+        shift 3
         trap '\''"$rm_path" -rf -- "$stage_dir"'\'' EXIT
-        "$@"
-    ' sys-bootstrap "$ROOT_STAGE_DIR" "$rm_path" "$env_path" "$@" "$ROOT_STAGE_PATH"
+        if ! "$env_path" --default-signal=INT,QUIT /bin/true 2>/dev/null; then
+            "$@"
+            exit
+        fi
+        terminate_child() {
+            trap "" HUP INT TERM
+            kill -s "$1" "$child" 2>/dev/null || true
+            wait "$child" || true
+            exit "$2"
+        }
+        "$env_path" --default-signal=INT,QUIT -- "$@" <&0 &
+        child=$!
+        trap '\''terminate_child HUP 129'\'' HUP
+        trap '\''terminate_child INT 130'\'' INT
+        trap '\''terminate_child TERM 143'\'' TERM
+        wait "$child"
+    ' sys-bootstrap "$ROOT_STAGE_DIR" "$rm_path" "$env_path" "$env_path" "$@" "$ROOT_STAGE_PATH"
 }
 
 persist_settings() {
