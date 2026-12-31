@@ -102,7 +102,7 @@ func writeReaderAtomically(path string, reader io.Reader, mode os.FileMode, pref
 		}
 	}()
 	if uid >= 0 {
-		if err := unix.Fchown(int(tmp.Fd()), uid, gid); err != nil {
+		if err := setAtomicFileOwner(tmp, uid, gid); err != nil {
 			_ = tmp.Close()
 			return fmt.Errorf("set temporary file ownership for %s: %w", path, err)
 		}
@@ -134,6 +134,25 @@ func writeReaderAtomically(path string, reader io.Reader, mode os.FileMode, pref
 		return fmt.Errorf("sync parent directory for %s: %w", path, err)
 	}
 	return nil
+}
+
+// An unprivileged owner may replace their own file even if its current group
+// is no longer usable by that account. The new inode then retains the group
+// selected at creation (the effective group or the parent's setgid group).
+func setAtomicFileOwner(file *os.File, uid, gid int) error {
+	fd := int(file.Fd())
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil {
+		return err
+	}
+	if int(stat.Uid) == uid && int(stat.Gid) == gid {
+		return nil
+	}
+	err := unix.Fchown(fd, uid, gid)
+	if errors.Is(err, unix.EPERM) && os.Geteuid() != 0 && uid == os.Geteuid() && int(stat.Uid) == uid {
+		return nil
+	}
+	return err
 }
 
 func createAtomicTempAt(parent *os.File, mode os.FileMode) (string, *os.File, error) {

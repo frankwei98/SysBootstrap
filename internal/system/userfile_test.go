@@ -3,6 +3,7 @@ package system
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -46,5 +47,22 @@ func TestOpenInvokingUserFileBeneathCreatesAndReopens(t *testing.T) {
 	}
 	if string(data) != "one\ntwo\n" {
 		t.Fatalf("unexpected contents: %q", data)
+	}
+}
+
+func TestManagedHomeTargetRejectsUntrustedAncestors(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux home alias policy")
+	}
+	path := filepath.Join(t.TempDir(), "home")
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if dir, err := openDirectoryPath(path, true); err == nil {
+		_ = dir.Close()
+		t.Fatal("trusted traversal accepted a writable directory")
 	}
 }

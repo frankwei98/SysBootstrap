@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -135,6 +136,10 @@ func safeRelativeComponents(relative string) ([]string, error) {
 }
 
 func openDirectoryFromRoot(path string) (*os.File, error) {
+	return openDirectoryPath(path, false)
+}
+
+func openDirectoryPath(path string, trustedTarget bool) (*os.File, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
@@ -147,16 +152,36 @@ func openDirectoryFromRoot(path string) (*os.File, error) {
 	currentPath := string(filepath.Separator)
 	for _, component := range splitPathComponents(abs) {
 		componentPath := filepath.Join(currentPath, component)
-		flags := secureUserDirFlags
-		if isPlatformManagedSymlink(componentPath) {
-			flags &^= unix.O_NOFOLLOW
+		var child *os.File
+		if !trustedTarget && runtime.GOOS == "linux" && componentPath == "/home" {
+			child, err = openLinuxHome(current)
+		} else {
+			flags := secureUserDirFlags
+			if !trustedTarget && isPlatformManagedSymlink(componentPath) {
+				flags &^= unix.O_NOFOLLOW
+			}
+			var childFD int
+			childFD, err = unix.Openat(int(current.Fd()), component, flags, 0)
+			if err == nil {
+				child = os.NewFile(uintptr(childFD), component)
+			}
 		}
-		childFD, err := unix.Openat(int(current.Fd()), component, flags, 0)
 		if err != nil {
 			_ = current.Close()
 			return nil, err
 		}
-		child := os.NewFile(uintptr(childFD), component)
+		if trustedTarget {
+			var stat unix.Stat_t
+			err = unix.Fstat(int(child.Fd()), &stat)
+			if err != nil || stat.Uid != 0 || stat.Mode&0o022 != 0 {
+				_ = child.Close()
+				_ = current.Close()
+				if err != nil {
+					return nil, err
+				}
+				return nil, fmt.Errorf("managed /home target component %s must be root-owned and writable only by its owner", componentPath)
+			}
+		}
 		if err := current.Close(); err != nil {
 			_ = child.Close()
 			return nil, err
@@ -165,6 +190,44 @@ func openDirectoryFromRoot(path string) (*os.File, error) {
 		currentPath = componentPath
 	}
 	return current, nil
+}
+
+// A Linux /home alias can be provisioned by the administrator. Follow it
+// only from the pinned root, and open its target with ownership checks and
+// O_NOFOLLOW on every component. User-controlled links beneath it stay denied.
+func openLinuxHome(root *os.File) (*os.File, error) {
+	rootFD := int(root.Fd())
+	fd, err := unix.Openat(rootFD, "home", secureUserDirFlags, 0)
+	if err == nil {
+		return os.NewFile(uintptr(fd), "home"), nil
+	}
+	if !errors.Is(err, unix.ELOOP) && !errors.Is(err, unix.ENOTDIR) {
+		return nil, err
+	}
+	var stat unix.Stat_t
+	if statErr := unix.Fstatat(rootFD, "home", &stat, unix.AT_SYMLINK_NOFOLLOW); statErr != nil {
+		return nil, statErr
+	}
+	if stat.Mode&unix.S_IFMT != unix.S_IFLNK || stat.Uid != 0 {
+		return nil, fmt.Errorf("refusing unsafe /home directory or symlink: %w", err)
+	}
+
+	target := make([]byte, 4096)
+	n, err := unix.Readlinkat(rootFD, "home", target)
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 || n == len(target) {
+		return nil, fmt.Errorf("invalid managed /home symlink target")
+	}
+	targetPath := string(target[:n])
+	for _, component := range strings.Split(targetPath, "/") {
+		if component == ".." {
+			return nil, fmt.Errorf("managed /home symlink target contains a parent component")
+		}
+	}
+	// Opening a relative link from the root makes its target root-relative.
+	return openDirectoryPath(filepath.Join("/", targetPath), true)
 }
 
 func openOrCreateDirectoryAt(parent *os.File, name string) (*os.File, error) {

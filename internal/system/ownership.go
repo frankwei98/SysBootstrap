@@ -35,6 +35,16 @@ func RejectSymlinkPath(path string) error {
 			return fmt.Errorf("cannot inspect %s: %w", current, statErr)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
+			if runtime.GOOS == "linux" && current == "/home" {
+				dir, err := openDirectoryFromRoot(current)
+				if err != nil {
+					return fmt.Errorf("cannot open managed /home directory: %w", err)
+				}
+				if err := dir.Close(); err != nil {
+					return err
+				}
+				continue
+			}
 			if isPlatformManagedSymlink(current) {
 				continue
 			}
