@@ -484,3 +484,11 @@ func TestPreviewPlanConfigDoesNotSetSSHPort(t *testing.T) {
 		t.Fatalf("Timezone = %q, want Etc/UTC", cfg.Timezone)
 	}
 }
+
+func TestConfigCmdRejectsInvalidArguments(t *testing.T) {
+	for _, args := range [][]string{{"unknown", "value"}, {"language"}, {"apt-mirror", "default", "extra"}} {
+		if err := ConfigCmd(args); err == nil || !strings.Contains(err.Error(), "config language") {
+			t.Errorf("ConfigCmd(%q) = %v, want config usage error", args, err)
+		}
+	}
+}
