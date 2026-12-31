@@ -622,23 +622,25 @@ test_no_test_euid_in_production() {
     fi
 }
 
-test_resolve_version_falls_back_from_jsdelivr() {
-    TEST_NAME="resolve_version: optional jsDelivr failure falls back to GitHub"
+test_resolve_version_uses_only_github_metadata() {
+    TEST_NAME="resolve_version: mainland mirror uses only GitHub metadata"
     reset_state
     # shellcheck disable=SC2034
     REGION="china"
-    JSDELIVR_API="https://jsdelivr.invalid/metadata"
     GITHUB_API="https://github.invalid/releases/latest"
+    local requests
+    requests="$(mktemp)"
     # shellcheck disable=SC2317,SC2329
     curl() {
         local arg
         for arg in "$@"; do
-            if [[ "$arg" == "$JSDELIVR_API" ]]; then
+            if [[ "$arg" == https://* ]]; then
+                printf '%s\n' "$arg" >> "$requests"
+                if [[ "$arg" == "$GITHUB_API" ]]; then
+                    printf '%s\n' '{"tag_name":"v9.8.7"}'
+                    return 0
+                fi
                 return 22
-            fi
-            if [[ "$arg" == "$GITHUB_API" ]]; then
-                printf '%s\n' '{"tag_name":"v9.8.7"}'
-                return 0
             fi
         done
         return 1
@@ -647,6 +649,32 @@ test_resolve_version_falls_back_from_jsdelivr() {
     resolved="$(resolve_version)"
     unset -f curl
     assert_equal "$resolved" "v9.8.7"
+    assert_equal "$(<"$requests")" "$GITHUB_API"
+    rm -f "$requests"
+}
+
+test_china_download_falls_back_to_github() {
+    TEST_NAME="download: tries both mainland proxies and GitHub"
+    reset_state
+    local saved_resolve_version saved_download_from_url saved_verify_download
+    saved_resolve_version="$(declare -f resolve_version)"
+    saved_download_from_url="$(declare -f download_from_url)"
+    saved_verify_download="$(declare -f verify_download)"
+    # shellcheck disable=SC2034
+    REGION="china"
+    resolve_version() { echo "v9.8.7"; }
+    local requests=""
+    download_from_url() {
+        requests+=" $1"
+        [[ "$1" == https://github.com/* ]]
+    }
+    verify_download() { :; }
+    download linux_amd64
+    local asset="https://github.com/${REPO}/releases/download/v9.8.7/sys-bootstrap_linux_amd64"
+    assert_equal "$requests" " https://gh-proxy.org/$asset https://ghfast.top/$asset $asset"
+    eval "$saved_resolve_version"
+    eval "$saved_download_from_url"
+    eval "$saved_verify_download"
 }
 
 echo "Running install.sh tests..."
@@ -672,7 +700,8 @@ test_temp_run_reload_shell_declined
 test_temp_run_reload_shell_default_yes
 test_shell_reload_command_is_manual_friendly
 test_no_test_euid_in_production
-test_resolve_version_falls_back_from_jsdelivr
+test_resolve_version_uses_only_github_metadata
+test_china_download_falls_back_to_github
 
 echo ""
 echo "Results: $PASS passed, $FAIL failed"

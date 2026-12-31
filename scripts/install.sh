@@ -12,7 +12,6 @@ REPO="frankwei98/SysBootstrap"
 BINARY="sys-bootstrap"
 INSTALL_DIR="/usr/local/bin"
 GITHUB_API="https://api.github.com/repos/${REPO}/releases/latest"
-JSDELIVR_API="https://data.jsdelivr.com/v1/package/gh/${REPO}"
 REGION="overseas"
 VERSION=""
 LANG_CHOICE="en"
@@ -397,12 +396,14 @@ choose_region() {
         echo "下载区域："
         echo "  1) 海外（默认）"
         echo "  2) 中国大陆（优先使用镜像/代理 CDN）"
+        echo "  两种模式均需访问 GitHub 以获取官方版本信息和校验和。"
         echo ""
         prompt_read choice "选择 [1/2]: "
     else
         echo "Download region:"
         echo "  1) Overseas (default)"
         echo "  2) China mainland (prefer mirror/proxy CDN)"
+        echo "  Both modes require GitHub access for official release metadata and checksums."
         echo ""
         prompt_read choice "Selection [1/2]: "
     fi
@@ -454,38 +455,13 @@ check_deps() {
 }
 
 resolve_version() {
-    local version github_version github_metadata raw_version
-
-    if [[ "$REGION" == "china" ]]; then
-        if raw_version=$(
-            curl -fsSL --connect-timeout 10 --max-time 20 --retry 1 "$JSDELIVR_API" \
-                | sed -n '/"versions"/,/\]/p' \
-                | grep -o '"[^"]*"' \
-                | tail -1 \
-                | tr -d '"'
-        ); then
-            :
-        else
-            warn "jsDelivr metadata unavailable; using authoritative GitHub metadata"
-            raw_version=""
-        fi
-        if [[ -n "${raw_version:-}" ]]; then
-            version="v${raw_version}"
-        fi
-    fi
+    local github_version github_metadata
 
     github_metadata=$(curl -fsSL --connect-timeout 10 --max-time 20 --retry 1 "$GITHUB_API") \
         || die "Could not fetch authoritative release metadata from GitHub API."
     github_version=$(awk -F '"' '/"tag_name"[[:space:]]*:/ { for (i = 1; i <= NF; i++) if ($i == "tag_name") { print $(i + 2); exit } }' <<< "$github_metadata")
     [[ -n "${github_version:-}" ]] || die "Could not determine latest release version from GitHub API."
-
-    if [[ "$REGION" == "china" && -n "${version:-}" && "$version" != "$github_version" ]]; then
-        warn "jsDelivr metadata is stale (${version}); using GitHub latest ${github_version}"
-    fi
-    version="$github_version"
-
-    [[ -n "${version:-}" ]] || die "Could not determine latest release version."
-    echo "$version"
+    printf '%s\n' "$github_version"
 }
 
 download_from_url() {
@@ -546,7 +522,7 @@ verify_download() {
 
 download() {
     local platform="$1"
-    local github_url jsdelivr_url ghproxy_url ghfast_url
+    local github_url ghproxy_url ghfast_url
 
     VERSION=$(resolve_version)
     github_url="https://github.com/${REPO}/releases/download/${VERSION}/${BINARY}_${platform}"
@@ -554,13 +530,9 @@ download() {
     if [[ "$REGION" == "china" ]]; then
         ghproxy_url="https://gh-proxy.org/${github_url}"
         ghfast_url="https://ghfast.top/${github_url}"
-        jsdelivr_url="https://cdn.jsdelivr.net/gh/${REPO}@releases/download/${VERSION}/${BINARY}_${platform}"
-
         if download_from_url "$ghproxy_url"; then
             :
         elif download_from_url "$ghfast_url"; then
-            :
-        elif download_from_url "$jsdelivr_url"; then
             :
         else
             warn "China mirrors/proxies failed, falling back to GitHub release"

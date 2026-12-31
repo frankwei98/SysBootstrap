@@ -20,6 +20,8 @@ China mainland mirror:
 curl -fsSL https://cdn.jsdelivr.net/gh/frankwei98/SysBootstrap@main/scripts/install.sh | bash
 ```
 
+The mainland option tries proxies for the binary download. Both regions require access to `api.github.com` and GitHub Releases for official release metadata and the checksum.
+
 The installer will ask for:
 
 - language
