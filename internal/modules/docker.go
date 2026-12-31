@@ -99,11 +99,14 @@ func (m *DockerModule) Run(ctx context.Context, sys *system.Context, cfg *types.
 		log.Success("Docker apt repository configured")
 	}
 
+	if !hasDocker || !hasCompose {
+		if res, err := dockerRunAptFn(ctx, "update", "-y"); err != nil || res == nil || res.ExitCode != 0 {
+			return system.FormatCommandError("apt-get update before installing Docker packages failed", res, err)
+		}
+	}
+
 	if !hasDocker {
 		log.Info("Installing Docker packages...")
-		if res, err := dockerRunAptFn(ctx, "update", "-y"); err != nil || res == nil || res.ExitCode != 0 {
-			return system.FormatCommandError("apt-get update before Docker install failed", res, err)
-		}
 		if res, err := dockerRunAptFn(ctx, "install", "-y",
 			"docker-ce", "docker-ce-cli", "containerd.io", "docker-buildx-plugin", "docker-compose-plugin"); err != nil || res == nil || res.ExitCode != 0 {
 			return system.FormatCommandError("Docker package installation failed", res, err)

@@ -220,7 +220,17 @@ func TestDockerPlanRejectsUnsupportedRepoArchitectures(t *testing.T) {
 	}
 }
 
-func TestDockerRunInstallsAndConfiguresGroup(t *testing.T) {
+func TestDockerRunRefreshesRepoBeforeInstallingPackages(t *testing.T) {
+	t.Run("Docker and Compose missing", func(t *testing.T) {
+		testDockerRunInstallsAndConfiguresGroup(t, false, "docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin")
+	})
+	t.Run("only Compose missing", func(t *testing.T) {
+		testDockerRunInstallsAndConfiguresGroup(t, true, "docker-compose-plugin")
+	})
+}
+
+func testDockerRunInstallsAndConfiguresGroup(t *testing.T, hasDocker bool, packages string) {
+	t.Helper()
 	origPath := os.Getenv("PATH")
 	origInstalled := dockerInstalledFn
 	origCompose := dockerComposePluginInstalledFn
@@ -268,7 +278,7 @@ exit 0
 	t.Setenv("SYSBOOTSTRAP_TEST_LOG", logFile)
 	t.Setenv("PATH", tempBin+":"+origPath)
 
-	dockerInstalledFn = func() bool { return false }
+	dockerInstalledFn = func() bool { return hasDocker }
 	dockerComposePluginInstalledFn = func() bool { return false }
 	dockerServiceEnabledFn = func() bool { return false }
 	dockerGroupSatisfiedWithConfigFn = func(_ *system.Context, cfg *types.Config) (bool, string) {
@@ -299,12 +309,16 @@ exit 0
 		t.Fatalf("read log file failed: %v", err)
 	}
 	text := string(content)
+	installCommand := "install -y " + packages
+	repoPos := strings.Index(text, "ensureDockerRepo")
+	updatePos := strings.Index(text, "update -y")
+	installPos := strings.Index(text, installCommand)
+	if repoPos < 0 || updatePos <= repoPos || installPos <= updatePos {
+		t.Fatalf("expected repo configuration, apt update, then %q:\n%s", installCommand, text)
+	}
 	for _, want := range []string{
-		"ensureDockerRepo",
 		"DPkg::Lock::Timeout=120",
 		"Acquire::Retries=3",
-		"update -y",
-		"install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin",
 		"systemctl enable --now docker",
 		"usermod -aG docker deploy",
 	} {
