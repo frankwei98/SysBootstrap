@@ -107,8 +107,8 @@ func TestBaseCheckDoesNotMentionZellij(t *testing.T) {
 
 func TestBaseAlwaysPlansSystemRefreshWhenPackagesAreInstalled(t *testing.T) {
 	binDir := t.TempDir()
-	dpkgPath := filepath.Join(binDir, "dpkg")
-	if err := os.WriteFile(dpkgPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	dpkgPath := filepath.Join(binDir, "dpkg-query")
+	if err := os.WriteFile(dpkgPath, []byte("#!/bin/sh\necho installed\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir)

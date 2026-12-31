@@ -251,7 +251,8 @@ func RunQuietOutput(name string, args ...string) string {
 
 // DpkgInstalled checks if a Debian package is installed.
 func DpkgInstalled(pkg string) bool {
-	return RunQuiet("dpkg", "-s", pkg)
+	res, err := Run("dpkg-query", "--show", "--showformat=${db:Status-Status}", "--", pkg)
+	return err == nil && res.ExitCode == 0 && strings.TrimSpace(res.Stdout) == "installed"
 }
 
 // CommandExists checks if a command is available in PATH.
