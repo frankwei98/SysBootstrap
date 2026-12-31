@@ -150,12 +150,19 @@ func resolveExistingPath(path string) (string, error) {
 	}
 }
 
+const (
+	nvmUninstallDir        = ".nvm"
+	bunUninstallDir        = ".bun"
+	pnpmDataUninstallDir   = ".local/share/pnpm"
+	pnpmConfigUninstallDir = ".config/pnpm"
+)
+
 // ScanUninstallItems detects user-level software installed in the given home directory.
 func ScanUninstallItems(homeDir string) []UninstallItem {
 	var items []UninstallItem
 
 	// 1. nvm / Node.js
-	nvmDir := userScopedEnvDir("NVM_DIR", homeDir, filepath.Join(homeDir, ".nvm"))
+	nvmDir := userScopedEnvDir("NVM_DIR", homeDir, filepath.Join(homeDir, nvmUninstallDir))
 	if dirExists(nvmDir) {
 		items = append(items, UninstallItem{
 			ID:          "nvm",
@@ -166,7 +173,7 @@ func ScanUninstallItems(homeDir string) []UninstallItem {
 	}
 
 	// 2. bun
-	bunDir := userScopedEnvDir("BUN_INSTALL", homeDir, filepath.Join(homeDir, ".bun"))
+	bunDir := userScopedEnvDir("BUN_INSTALL", homeDir, filepath.Join(homeDir, bunUninstallDir))
 	if dirExists(bunDir) {
 		items = append(items, UninstallItem{
 			ID:          "bun",
@@ -228,13 +235,13 @@ func pnpmUserDirs(homeDir string) []string {
 	var dirs []string
 
 	// Primary: $PNPM_HOME or ~/.local/share/pnpm
-	pnpmHome := userScopedEnvDir("PNPM_HOME", homeDir, filepath.Join(homeDir, ".local", "share", "pnpm"))
+	pnpmHome := userScopedEnvDir("PNPM_HOME", homeDir, filepath.Join(homeDir, pnpmDataUninstallDir))
 	if dirExists(pnpmHome) {
 		dirs = append(dirs, pnpmHome)
 	}
 
 	// Also check ~/.config/pnpm
-	configDir := filepath.Join(homeDir, ".config", "pnpm")
+	configDir := filepath.Join(homeDir, pnpmConfigUninstallDir)
 	if dirExists(configDir) && configDir != pnpmHome {
 		dirs = append(dirs, configDir)
 	}
@@ -643,12 +650,12 @@ func cleanSingleRC(ctx context.Context, rcFile string, patterns []*regexp.Regexp
 func standardUninstallDir(home, id, dir string) bool {
 	switch id {
 	case "nvm":
-		return dir == filepath.Join(home, ".nvm")
+		return dir == filepath.Join(home, nvmUninstallDir)
 	case "bun":
-		return dir == filepath.Join(home, ".bun")
+		return dir == filepath.Join(home, bunUninstallDir)
 	case "pnpm":
-		return dir == filepath.Join(home, ".local", "share", "pnpm") ||
-			dir == filepath.Join(home, ".config", "pnpm")
+		return dir == filepath.Join(home, pnpmDataUninstallDir) ||
+			dir == filepath.Join(home, pnpmConfigUninstallDir)
 	}
 	return false
 }
