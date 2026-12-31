@@ -125,3 +125,17 @@ func TestWriteFileAtomicallyWithOwnerAndXattrsRestoresMetadata(t *testing.T) {
 		t.Fatalf("mode = %o, want 640", info.Mode().Perm())
 	}
 }
+
+func TestWriteFileAtomicallyDoesNotReplayLinuxInodeSecurityMetadata(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux extended attribute namespaces")
+	}
+	path := filepath.Join(t.TempDir(), "config")
+	if err := WriteFileAtomicallyWithOwnerAndXattrs(path, []byte("new"), 0o640,
+		os.Getuid(), os.Getgid(), map[string][]byte{
+			"security.ima":   []byte("old integrity metadata"),
+			"trusted.opaque": []byte("old filesystem metadata"),
+		}); err != nil {
+		t.Fatalf("file replacement failed replaying managed attributes: %v", err)
+	}
+}
