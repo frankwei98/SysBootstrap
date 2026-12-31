@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/frankwei98/sys-bootstrap/internal/logging"
 	"github.com/frankwei98/sys-bootstrap/internal/system"
@@ -383,13 +384,14 @@ exit 0
 		"install -y fail2ban",
 		"fail2ban-client -d",
 		"systemctl enable --now fail2ban",
+		"fail2ban-client status sshd",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("fail2ban run log missing %q:\n%s", want, text)
 		}
 	}
-	if count := strings.Count(text, "fail2ban-client -d"); count != 2 {
-		t.Fatalf("expected fail2ban-client -d twice, got %d:\n%s", count, text)
+	if validate, start, status := strings.Index(text, "fail2ban-client -d"), strings.Index(text, "systemctl enable --now"), strings.Index(text, "fail2ban-client status sshd"); !(validate < start && start < status) {
+		t.Fatalf("expected configuration validation, service start, then live jail check:\n%s", text)
 	}
 
 	jailContent, err := os.ReadFile(fail2banManagedJailPath)
@@ -512,6 +514,59 @@ exit 0
 	}
 	if !strings.Contains(string(commands), "systemctl restart fail2ban") {
 		t.Fatalf("rollback did not restore the originally active service:\n%s", commands)
+	}
+}
+
+func TestFail2banRunRestartsActiveDisabledServiceAfterJailChange(t *testing.T) {
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	originalJailPath := fail2banManagedJailPath
+	fail2banManagedJailPath = filepath.Join(stateDir, "99-sys-bootstrap.local")
+	t.Cleanup(func() { fail2banManagedJailPath = originalJailPath })
+	if err := writeFail2banManagedJail(&types.Config{SSHPort: 22}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAIL2BAN_TEST_STATE", stateDir)
+	t.Setenv("FAIL2BAN_TEST_JAIL", fail2banManagedJailPath)
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	writeFakeCommand(t, binDir, "dpkg-query", "#!/bin/sh\necho installed\n")
+	writeFakeCommand(t, binDir, "systemctl", `#!/bin/sh
+case "$*" in
+  "is-enabled fail2ban")
+    [ -f "$FAIL2BAN_TEST_STATE/enabled" ] || exit 1
+    echo enabled
+    ;;
+  "is-active fail2ban") echo active ;;
+  "enable --now fail2ban") : > "$FAIL2BAN_TEST_STATE/enabled" ;;
+  "restart fail2ban") cp "$FAIL2BAN_TEST_JAIL" "$FAIL2BAN_TEST_STATE/loaded" ;;
+  *) exit 1 ;;
+esac
+`)
+	writeFakeCommand(t, binDir, "fail2ban-client", `#!/bin/sh
+case "$*" in
+  "-d") exit 0 ;;
+  "status sshd") grep -q "^port = 22000$" "$FAIL2BAN_TEST_STATE/loaded" ;;
+  *) exit 1 ;;
+esac
+`)
+
+	log, err := logging.New(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := NewFail2banModule().Run(ctx, &system.Context{}, &types.Config{SSHPort: 22000}, log); err != nil {
+		t.Fatal(err)
+	}
+	if !fail2banUnitEnabled() {
+		t.Fatal("fail2ban was not enabled")
+	}
+	loaded, err := os.ReadFile(filepath.Join(stateDir, "loaded"))
+	if err != nil || !strings.Contains(string(loaded), "port = 22000") {
+		t.Fatalf("running jail did not pick up the new port: %q, %v", loaded, err)
 	}
 }
 

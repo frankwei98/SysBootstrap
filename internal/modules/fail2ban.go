@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/frankwei98/sys-bootstrap/internal/logging"
 	"github.com/frankwei98/sys-bootstrap/internal/system"
@@ -97,8 +98,12 @@ func (m *Fail2banModule) Plan(ctx context.Context, sys *system.Context, cfg *typ
 			Detail: detail,
 		})
 	}
-	if !fail2banServiceEnabled() {
+	active := fail2banServiceActive()
+	if !fail2banUnitEnabled() || !active {
 		steps = append(steps, types.Step{Module: "fail2ban", Title: "Enable fail2ban service", Detail: "systemctl enable --now fail2ban"})
+	}
+	if active && !jailConfigured {
+		steps = append(steps, types.Step{Module: "fail2ban", Title: "Restart fail2ban to load the updated jail", Detail: "systemctl restart fail2ban"})
 	}
 	return steps, nil
 }
@@ -139,15 +144,21 @@ func (m *Fail2banModule) Run(ctx context.Context, sys *system.Context, cfg *type
 		return fail2banErrorWithRollback(err, journal)
 	}
 
-	if !fail2banServiceEnabled() {
+	// Package installation may have started the service. Check its current
+	// state separately from the pre-install state saved for rollback.
+	enabled, active := fail2banUnitEnabled(), fail2banServiceActive()
+	if !enabled || !active {
 		log.Info("Enabling fail2ban service...")
 		if res, err := system.Run("systemctl", "enable", "--now", "fail2ban"); err != nil || res == nil || res.ExitCode != 0 {
 			primaryErr := system.FormatCommandError("failed to enable fail2ban service", res, err)
 			return fail2banErrorWithRollback(primaryErr, journal)
 		}
 		log.Success("fail2ban service enabled")
-	} else {
-		log.Info("fail2ban service already enabled, restarting")
+	}
+	// enable --now starts an inactive unit and leaves an active unit running.
+	// A running service needs a restart to pick up a changed jail.
+	if active && (!jailConfigured || enabled) {
+		log.Info("Restarting fail2ban service...")
 		if res, err := system.Run("systemctl", "restart", "fail2ban"); err != nil || res == nil || res.ExitCode != 0 {
 			primaryErr := system.FormatCommandError("failed to restart fail2ban service", res, err)
 			return fail2banErrorWithRollback(primaryErr, journal)
@@ -155,8 +166,8 @@ func (m *Fail2banModule) Run(ctx context.Context, sys *system.Context, cfg *type
 		log.Success("fail2ban service restarted")
 	}
 
-	log.Info("Validating fail2ban configuration after service changes...")
-	if err := validateFail2banConfig("fail2ban configuration validation failed after service changes"); err != nil {
+	log.Info("Checking the running fail2ban sshd jail...")
+	if err := waitForFail2banSSHDJail(ctx); err != nil {
 		return fail2banErrorWithRollback(err, journal)
 	}
 
@@ -444,6 +455,29 @@ func validateFail2banConfig(action string) error {
 		return system.FormatCommandError(action, res, err)
 	}
 	return nil
+}
+
+// systemd can report the unit started before fail2ban has opened its socket
+// and loaded its jails.
+func waitForFail2banSSHDJail(ctx context.Context) error {
+	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		res, err := system.RunWithContext(checkCtx, "fail2ban-client", "status", "sshd")
+		if err == nil && res != nil && res.ExitCode == 0 {
+			return nil
+		}
+		select {
+		case <-checkCtx.Done():
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return system.FormatCommandError("fail2ban sshd jail did not become available", res, err)
+		case <-ticker.C:
+		}
+	}
 }
 
 func effectiveSSHPort(cfg *types.Config) int {
