@@ -331,65 +331,22 @@ func ensurePnpmUserDirsContext(ctx context.Context, sys *system.Context) error {
 		return fmt.Errorf("cannot determine target home directory for pnpm")
 	}
 
-	// Reject symlinks in parent directories to prevent path traversal
-	for _, dir := range []string{
-		filepath.Join(home, ".local"),
-		filepath.Join(home, ".local", "share"),
-		filepath.Join(home, ".config"),
-	} {
-		if info, err := os.Lstat(dir); err == nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("refusing to modify %s: it is a symlink (potential path traversal)", dir)
-			}
-		}
-	}
-
 	dirs := []string{
 		filepath.Join(home, ".local", "share", "pnpm", "bin"),
 		filepath.Join(home, ".config", "pnpm"),
 	}
 	for _, dir := range dirs {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("failed to create pnpm directory %s: %w", dir, err)
+		if err := system.RejectSymlinkPathBelow(home, dir); err != nil {
+			return fmt.Errorf("refusing unsafe pnpm directory: %w", err)
 		}
 	}
 
-	if os.Geteuid() != 0 {
-		return nil
-	}
-
-	username := system.TargetUsername(sys)
-	if username == "" || username == "root" {
-		return nil
-	}
-
-	targetUser := system.TargetUser(sys)
-	owner := fmt.Sprintf("%s:%s", username, username)
-	if targetUser != nil && targetUser.Uid != "" && targetUser.Gid != "" {
-		owner = fmt.Sprintf("%s:%s", targetUser.Uid, targetUser.Gid)
-	}
-	parentDirs := []string{
-		filepath.Join(home, ".local"),
-		filepath.Join(home, ".local", "share"),
-		filepath.Join(home, ".config"),
-	}
-	for _, path := range parentDirs {
-		if res, err := system.RunWithContext(ctx, "chown", owner, path); err != nil || res.ExitCode != 0 {
-			return formatCommandErrorForContext(ctx, fmt.Sprintf("failed to chown pnpm directory %s", path), res, err)
-		}
-	}
-
-	pnpmDirs := []string{
-		filepath.Join(home, ".local", "share", "pnpm"),
-		filepath.Join(home, ".config", "pnpm"),
-	}
-	for _, path := range pnpmDirs {
-		if res, err := system.RunWithContext(ctx, "chown", "-R", owner, path); err != nil || res.ExitCode != 0 {
-			return formatCommandErrorForContext(ctx, fmt.Sprintf("failed to chown pnpm directory %s", path), res, err)
-		}
+	// Keep creation under the target account even if a directory changes
+	// between inspection and mkdir. The target user already owns this state.
+	args := append([]string{"-p", "--"}, dirs...)
+	res, err := system.RunAsUserWithInputContext(ctx, sys, "", "mkdir", args...)
+	if err != nil || res == nil || res.ExitCode != 0 {
+		return formatCommandErrorForContext(ctx, "failed to create pnpm directories", res, err)
 	}
 	return nil
 }
