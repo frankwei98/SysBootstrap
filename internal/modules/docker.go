@@ -83,13 +83,13 @@ func (m *DockerModule) Plan(ctx context.Context, sys *system.Context, cfg *types
 
 	var steps []types.Step
 	if needsRepo {
-		steps = append(steps, types.Step{Module: "docker", Title: "Configure Docker apt repository", Detail: "Docker official GPG key and apt source"})
+		steps = append(steps, types.Step{Module: "docker", Title: "Configure Docker apt repository", Detail: "Docker official GPG key and apt source", RequiresAPT: true})
 	}
 	if !hasDocker {
-		steps = append(steps, types.Step{Module: "docker", Title: "Install Docker packages", Detail: "docker-ce, docker-ce-cli, containerd.io, docker-buildx-plugin, docker-compose-plugin"})
+		steps = append(steps, types.Step{Module: "docker", Title: "Install Docker packages", Detail: "docker-ce, docker-ce-cli, containerd.io, docker-buildx-plugin, docker-compose-plugin", RequiresAPT: true})
 	}
 	if hasDocker && !hasCompose {
-		steps = append(steps, types.Step{Module: "docker", Title: "Install Compose plugin", Detail: "docker-compose-plugin"})
+		steps = append(steps, types.Step{Module: "docker", Title: "Install Compose plugin", Detail: "docker-compose-plugin", RequiresAPT: true})
 	}
 	if !serviceEnabled {
 		steps = append(steps, types.Step{Module: "docker", Title: "Enable docker service", Detail: "systemctl enable --now docker"})

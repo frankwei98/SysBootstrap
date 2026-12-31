@@ -558,3 +558,97 @@ exit 1
 		t.Fatal("expected docker service to be not ready when active state is not active")
 	}
 }
+
+func TestDockerPlanMarksOnlyAPTStepsWithRequiresAPT(t *testing.T) {
+	origInstalled := dockerInstalledFn
+	origCompose := dockerComposePluginInstalledFn
+	origService := dockerServiceEnabledFn
+	origGroup := dockerGroupSatisfiedWithConfigFn
+	origRepo := dockerRepoConfiguredFn
+	origLookupUser := dockerLookupUserFn
+	t.Cleanup(func() {
+		dockerInstalledFn = origInstalled
+		dockerComposePluginInstalledFn = origCompose
+		dockerServiceEnabledFn = origService
+		dockerGroupSatisfiedWithConfigFn = origGroup
+		dockerRepoConfiguredFn = origRepo
+		dockerLookupUserFn = origLookupUser
+	})
+
+	dockerServiceEnabledFn = func() bool { return false }
+	dockerGroupSatisfiedWithConfigFn = func(_ *system.Context, cfg *types.Config) (bool, string) {
+		return false, cfg.DockerUser
+	}
+	dockerRepoConfiguredFn = func(_ *system.Context) bool { return false }
+	dockerLookupUserFn = func(username string) (*user.User, error) {
+		return &user.User{Username: username}, nil
+	}
+
+	sys := &system.Context{
+		CurrentUser: &user.User{Username: "root", HomeDir: "/root"},
+		Arch:        "linux/amd64",
+		OSID:        "debian",
+		OSCodename:  "bookworm",
+	}
+	cfg := &types.Config{DockerUser: "deploy"}
+
+	cases := []struct {
+		name       string
+		hasDocker  bool
+		hasCompose bool
+		wantAPT    map[string]bool
+	}{
+		{
+			name:       "fresh install",
+			hasDocker:  false,
+			hasCompose: false,
+			wantAPT: map[string]bool{
+				"Configure Docker apt repository": true,
+				"Install Docker packages":         true,
+				"Enable docker service":           false,
+				"Add user to docker group":        false,
+				"Refresh shell access":            false,
+			},
+		},
+		{
+			name:       "compose only",
+			hasDocker:  true,
+			hasCompose: false,
+			wantAPT: map[string]bool{
+				"Configure Docker apt repository": true,
+				"Install Compose plugin":          true,
+				"Enable docker service":           false,
+				"Add user to docker group":        false,
+				"Refresh shell access":            false,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dockerInstalledFn = func() bool { return tc.hasDocker }
+			dockerComposePluginInstalledFn = func() bool { return tc.hasCompose }
+
+			steps, err := NewDockerModule().Plan(context.Background(), sys, cfg)
+			if err != nil {
+				t.Fatalf("Plan failed: %v", err)
+			}
+			seen := make(map[string]bool, len(steps))
+			for _, step := range steps {
+				seen[step.Title] = true
+				want, ok := tc.wantAPT[step.Title]
+				if !ok {
+					t.Fatalf("unexpected step %q", step.Title)
+				}
+				if step.RequiresAPT != want {
+					t.Errorf("step %q RequiresAPT = %v, want %v", step.Title, step.RequiresAPT, want)
+				}
+			}
+			for title := range tc.wantAPT {
+				if !seen[title] {
+					t.Errorf("missing expected step %q", title)
+				}
+			}
+		})
+	}
+}
