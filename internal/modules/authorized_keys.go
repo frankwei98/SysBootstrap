@@ -10,12 +10,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/frankwei98/sys-bootstrap/internal/system"
 )
 
 var githubUsernameRegex = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`)
@@ -56,9 +57,7 @@ type authorizedKeysHelperResponse struct {
 	NotFound bool     `json:"not_found,omitempty"`
 }
 
-var authorizedKeysSudoPathFn = func() (string, error) {
-	return exec.LookPath("sudo")
-}
+var runAuthorizedKeysAsUser = system.RunSelfAsUser
 
 func init() {
 	mode := os.Getenv(authorizedKeysHelperEnv)
@@ -120,20 +119,6 @@ func addAuthorizedKeys(ctx context.Context, username, home, dir, file string, ke
 	return response.Added, err
 }
 
-func preflightAuthorizedKeysForUser(username string) error {
-	if username == "" {
-		return nil
-	}
-	u, err := lookupUser(username)
-	if err == nil && u.Uid == "0" {
-		return nil
-	}
-	if _, err := authorizedKeysSudoPathFn(); err != nil {
-		return fmt.Errorf("sudo is required to manage authorized_keys for non-root user %s: %w", username, err)
-	}
-	return nil
-}
-
 func rollbackAuthorizedKeysForUser(ctx context.Context, username, home, file string, keys []string) (bool, error) {
 	u, err := lookupUser(username)
 	if err != nil {
@@ -181,30 +166,23 @@ func addAuthorizedKeysLocal(ctx context.Context, home, dir, file string, keys []
 }
 
 func runAuthorizedKeysHelper(ctx context.Context, username, home, mode string, request authorizedKeysHelperRequest) (authorizedKeysHelperResponse, error) {
-	sudoPath, err := authorizedKeysSudoPathFn()
+	account, err := lookupUser(username)
 	if err != nil {
-		return authorizedKeysHelperResponse{}, fmt.Errorf("sudo is required to manage authorized_keys for %s: %w", username, err)
+		return authorizedKeysHelperResponse{}, fmt.Errorf("cannot resolve user %s: %w", username, err)
+	}
+	if account.HomeDir != home {
+		return authorizedKeysHelperResponse{}, fmt.Errorf("home directory changed for %s", username)
 	}
 	payload, err := json.Marshal(request)
 	if err != nil {
 		return authorizedKeysHelperResponse{}, err
 	}
-	executable, err := os.Executable()
+	stdout, err := runAuthorizedKeysAsUser(ctx, account, authorizedKeysHelperEnv, mode, payload)
 	if err != nil {
-		return authorizedKeysHelperResponse{}, fmt.Errorf("locate current executable: %w", err)
-	}
-	cmd := exec.CommandContext(ctx, sudoPath, "-n", "-H", "-u", username,
-		"env", "HOME="+home, "USER="+username, "LOGNAME="+username,
-		authorizedKeysHelperEnv+"="+mode, executable)
-	cmd.Stdin = bytes.NewReader(payload)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return authorizedKeysHelperResponse{}, fmt.Errorf("authorized_keys helper failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+		return authorizedKeysHelperResponse{}, fmt.Errorf("authorized_keys helper failed: %w", err)
 	}
 	var response authorizedKeysHelperResponse
-	if err := json.NewDecoder(&stdout).Decode(&response); err != nil {
+	if err := json.Unmarshal(stdout, &response); err != nil {
 		return authorizedKeysHelperResponse{}, fmt.Errorf("decode authorized_keys helper response: %w", err)
 	}
 	if response.Error != "" {

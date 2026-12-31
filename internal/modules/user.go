@@ -164,11 +164,6 @@ func (m *UserModule) Run(ctx context.Context, sys *system.Context, cfg *types.Co
 	if !ValidateLinuxUsername(username) {
 		return fmt.Errorf("invalid username %q: use 1-32 lowercase letters, digits, hyphens, or underscores, starting with a letter", username)
 	}
-	if cfg.UserAddKey {
-		if err := preflightAuthorizedKeysForUser(username); err != nil {
-			return err
-		}
-	}
 	shell := desiredUserShell(cfg)
 	if !loginShellAvailableFn(shell) {
 		shellCommand := filepath.Base(shell)

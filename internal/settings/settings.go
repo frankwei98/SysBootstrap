@@ -2,12 +2,10 @@ package settings
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strings"
@@ -147,27 +145,14 @@ func runUserSettingsHelper(s Settings) error {
 	if err != nil {
 		return fmt.Errorf("encode user settings: %w", err)
 	}
-	executable, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("locate current executable: %w", err)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/usr/bin/sudo", "-n", "-H", "-u", username, "--",
-		"/usr/bin/env", "-i", "HOME="+invoker.HomeDir, "USER="+username, "LOGNAME="+username,
-		settingsUserHelperEnv+"=1", executable)
-	cmd.Stdin = bytes.NewReader(payload)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return fmt.Errorf("user settings helper timed out: %w", ctx.Err())
-		}
-		return fmt.Errorf("user settings helper failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	stdout, err := system.RunSelfAsUser(ctx, invoker, settingsUserHelperEnv, "1", payload)
+	if err != nil {
+		return fmt.Errorf("user settings helper failed: %w", err)
 	}
 	var response settingsHelperResponse
-	if err := json.NewDecoder(&stdout).Decode(&response); err != nil {
+	if err := json.Unmarshal(stdout, &response); err != nil {
 		return fmt.Errorf("decode user settings helper response: %w", err)
 	}
 	if response.Error != "" {
