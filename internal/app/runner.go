@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 
@@ -135,9 +134,7 @@ func (r *Runner) RunWithResult(ctx context.Context, cfg *types.Config, ids []str
 		if contractErr := moduleStateContractError(m.Name(), check, steps); contractErr != nil {
 			return result, contractErr
 		}
-		// A ready dependency does not need recurring maintenance unless it
-		// was explicitly selected for this run.
-		if check.Satisfied && (!check.RunWhenSatisfied || !slices.Contains(ids, id)) {
+		if shouldSkipModule(check, ids, id) {
 			r.log.Successf(i18n.T("runner_skipping"), m.Name())
 			if check.Message != "" {
 				r.log.Info(check.Message)

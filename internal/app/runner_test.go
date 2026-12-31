@@ -169,7 +169,7 @@ func TestRunnerRunsSatisfiedModuleWithRecurringWork(t *testing.T) {
 	}
 }
 
-func TestRunnerRunsRecurringDependencyOnlyWhenNeeded(t *testing.T) {
+func TestPlanAndRunnerAgreeOnRecurringDependencyWork(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
 		satisfied bool
@@ -189,9 +189,22 @@ func TestRunnerRunsRecurringDependencyOnlyWhenNeeded(t *testing.T) {
 			target := &runnerTestModule{id: "docker", deps: []string{"base"}}
 			registry.Register(base)
 			registry.Register(target)
+			sys := &system.Context{}
+			cfg := &types.Config{}
+			plan, err := GeneratePlan(context.Background(), sys, cfg, registry, tt.selected)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantStatus := "pending"
+			if tt.wantRuns == 0 {
+				wantStatus = "satisfied"
+			}
+			if got := plan.Modules[0]; got.ID != "base" || got.Status != wantStatus || len(got.Steps) != tt.wantRuns {
+				t.Fatalf("base plan = %+v, want %s with %d step(s)", got, wantStatus, tt.wantRuns)
+			}
 			capture := newCapturedRunnerLog(t)
 
-			if err := NewRunner(registry, &system.Context{}, capture.log).Run(context.Background(), &types.Config{}, tt.selected); err != nil {
+			if err := NewRunner(registry, sys, capture.log).Run(context.Background(), cfg, tt.selected); err != nil {
 				t.Fatal(err)
 			}
 			if base.runCount != tt.wantRuns || target.runCount != 1 {

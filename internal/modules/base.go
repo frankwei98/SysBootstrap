@@ -41,7 +41,6 @@ func (m *BaseModule) Check(ctx context.Context, sys *system.Context, cfg *types.
 	if cfg != nil && cfg.AptMirror == "cernet" {
 		message += ". CERNET mirror " + boolWord(!mirrorNeedsSwitch, "configured", "pending")
 	}
-	message += ". System package refresh pending"
 
 	return CheckResult{
 		// Package and mirror configuration are converged, but selecting base
