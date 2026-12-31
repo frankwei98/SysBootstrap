@@ -208,6 +208,16 @@ test_temp_user_mode_no_sudo() {
     assert_contains "$CAPTURED_CMD" "SYS_BOOTSTRAP_RUN_MODE=user"
 }
 
+test_temp_run_passes_explicit_defaults() {
+    TEST_NAME="temp run: empty menu choice uses explicit English and default source"
+    reset_state
+    PROMPT_VALUES=("" "" "n")
+    install_or_run >/dev/null
+    assert_contains "$CAPTURED_CMD" "SYS_BOOTSTRAP_RUN_MODE=user"
+    assert_contains "$CAPTURED_CMD" "SYS_BOOTSTRAP_LANG=en"
+    assert_contains "$CAPTURED_CMD" "SYS_BOOTSTRAP_APT_MIRROR=default"
+}
+
 test_temp_full_mode_nonroot_uses_sudo() {
     TEST_NAME="temp run full mode non-root: uses sudo env"
     reset_state
@@ -475,11 +485,23 @@ test_install_mode_persists_config_with_trusted_root_tools() {
     TEST_NAME="install mode: persists config through trusted root tools"
     reset_state
 
-    local saved_run_as_root attack_dir install_dir persisted_config config_content
+    local saved_run_as_root attack_dir install_dir persisted_config config_content test_mv
     saved_run_as_root="$(declare -f run_as_root)"
     attack_dir="$(mktemp -d)"
     install_dir="$(mktemp -d)"
-    persisted_config="${attack_dir}/persisted-config.env"
+    persisted_config="${attack_dir}/config-dir/config.env"
+    test_mv="${attack_dir}/mv"
+    if [[ "$(uname -s)" == Darwin ]]; then
+        # The installer targets Linux. Adapt GNU mv -T for the macOS fixture.
+        cat > "$test_mv" <<'EOF'
+#!/bin/sh
+shift
+exec /bin/mv -f "$@"
+EOF
+        chmod +x "$test_mv"
+    else
+        test_mv="$(trusted_system_command mv)"
+    fi
     # Consumed by sourced installer functions.
     # shellcheck disable=SC2034
     DOWNLOAD_DIR="$attack_dir"
@@ -512,15 +534,13 @@ test_install_mode_persists_config_with_trusted_root_tools() {
             install|sha256sum|shasum|rm|rmdir)
                 command "$@"
                 ;;
-            mkdir)
+            bash)
+                local args=("$@")
                 # The production target is /etc/sys-bootstrap; keep this test
-                # isolated while still exercising the privileged call.
-                ;;
-            cp)
-                command cp "$2" "$persisted_config"
-                ;;
-            chmod)
-                command chmod "$2" "$persisted_config"
+                # isolated while exercising the real settings transaction.
+                args[5]="${persisted_config%/*}"
+                args[11]="$test_mv"
+                command "${args[@]}"
                 ;;
             *)
                 echo "unexpected root command: $*" >&2
@@ -538,6 +558,7 @@ test_install_mode_persists_config_with_trusted_root_tools() {
         "install mode must persist the selected language"
     assert_contains "$config_content" "apt_mirror=cernet" \
         "install mode must persist the selected APT mirror"
+    assert_equal "$(path_mode "$persisted_config")" "644"
     if [[ ! -x "${install_dir}/sys-bootstrap" ]]; then
         FAIL=$((FAIL + 1))
         echo "FAIL: $TEST_NAME - installed binary was not created"
@@ -547,6 +568,37 @@ test_install_mode_persists_config_with_trusted_root_tools() {
 
     eval "$saved_run_as_root"
     command rm -rf -- "$attack_dir" "$install_dir"
+}
+
+test_settings_rename_failure_cleans_staging() {
+    TEST_NAME="install settings: failed rename leaves existing config and removes staging file"
+    reset_state
+    local saved_run_as_root config_dir
+    saved_run_as_root="$(declare -f run_as_root)"
+    config_dir="$(mktemp -d)"
+    printf '%s\n' "existing settings" > "${config_dir}/config.env"
+
+    # Fail the final rename after the settings file is staged.
+    run_as_root() {
+        local args=("$@")
+        args[11]="$(command -v false)"
+        # The shell builtin has no executable path of its own.
+        if [[ "${args[11]}" != /* ]]; then
+            args[11]="/usr/bin/false"
+        fi
+        command "${args[@]}"
+    }
+
+    if persist_settings "$config_dir" >/dev/null 2>&1; then
+        FAIL=$((FAIL + 1))
+        echo "FAIL: $TEST_NAME - should fail when rename fails"
+    else
+        PASS=$((PASS + 1))
+    fi
+    assert_equal "$(<"${config_dir}/config.env")" "existing settings"
+    assert_equal "$(find "$config_dir" -name '.config.env.*' -print)" ""
+    eval "$saved_run_as_root"
+    command rm -rf -- "$config_dir"
 }
 
 test_privileged_staging_avoids_user_path_tools() {
@@ -684,6 +736,7 @@ test_choose_run_mode_user
 test_choose_run_mode_full
 test_choose_run_mode_default
 test_temp_user_mode_no_sudo
+test_temp_run_passes_explicit_defaults
 test_temp_full_mode_nonroot_uses_sudo
 test_temp_full_mode_root_no_sudo
 test_temp_full_mode_no_sudo_available_dies
@@ -695,6 +748,7 @@ test_temp_full_mode_uses_verified_root_staging
 test_install_rejects_replacement_during_privileged_copy
 test_install_staging_remains_private
 test_install_mode_persists_config_with_trusted_root_tools
+test_settings_rename_failure_cleans_staging
 test_privileged_staging_avoids_user_path_tools
 test_temp_run_reload_shell_declined
 test_temp_run_reload_shell_default_yes

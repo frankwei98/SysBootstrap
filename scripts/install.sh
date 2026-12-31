@@ -23,6 +23,7 @@ CHECKSUM_PATH=""
 VERIFIED_SHA256=""
 ROOT_STAGE_DIR=""
 ROOT_STAGE_PATH=""
+CHILD_PID=""
 
 # Colors
 RED='\033[0;31m'
@@ -63,11 +64,28 @@ require_tty() {
 }
 
 run_with_tty() {
+    local status=0
     if has_tty; then
-        "$@" < /dev/tty
-        return
+        "$@" < /dev/tty &
+    else
+        "$@" <&0 &
     fi
-    "$@"
+    CHILD_PID=$!
+    wait "$CHILD_PID" || status=$?
+    CHILD_PID=""
+    return "$status"
+}
+
+terminate_install() {
+    local status="$1"
+    trap '' HUP INT TERM
+    if [[ -n "$CHILD_PID" ]]; then
+        # Give provisioning a chance to finish its rollback before removing
+        # an executable it may still need for its user helpers.
+        kill -TERM "$CHILD_PID" 2>/dev/null || true
+        wait "$CHILD_PID" || true
+    fi
+    exit "$status"
 }
 
 shell_reload_command() {
@@ -126,23 +144,30 @@ maybe_reload_shell_after_temp_run() {
 
 init_download_paths() {
     local tmp_base="${TMPDIR:-/tmp}"
-    DOWNLOAD_DIR=$(mktemp -d "${tmp_base%/}/${BINARY}.XXXXXX") || die "Failed to create temporary download directory."
+    local mktemp_path
+    mktemp_path=$(trusted_system_command mktemp) || die "Trusted mktemp is unavailable."
+    trap cleanup_download_dir EXIT
+    trap 'terminate_install 129' HUP
+    trap 'terminate_install 130' INT
+    trap 'terminate_install 143' TERM
+    DOWNLOAD_DIR=$("$mktemp_path" -d "${tmp_base%/}/${BINARY}.XXXXXX") || die "Failed to create temporary download directory."
     DOWNLOAD_PATH="${DOWNLOAD_DIR}/${BINARY}"
     CHECKSUM_PATH="${DOWNLOAD_DIR}/${BINARY}.sha256"
-    trap cleanup_download_dir EXIT
 }
 
 cleanup_download_dir() {
     local dir="${DOWNLOAD_DIR:-}"
+    local rm_path
 
     cleanup_root_stage || true
     if [[ -n "$dir" && -d "$dir" ]]; then
-        rm -rf -- "$dir"
+        rm_path=$(trusted_system_command rm) || return 1
+        "$rm_path" -rf -- "$dir"
     fi
 }
 
 can_use_sudo() {
-    command -v sudo &>/dev/null
+    trusted_system_command sudo >/dev/null
 }
 
 can_run_as_root() {
@@ -194,12 +219,19 @@ root_required_label() {
 }
 
 run_as_root() {
+    local sudo_path
+    local -a sudo_command
+
     if [[ $(current_euid) -eq 0 ]]; then
         "$@"
         return
     fi
-    if can_use_sudo; then
-        sudo "$@"
+    if sudo_path=$(trusted_system_command sudo); then
+        sudo_command=("$sudo_path")
+        if [[ "${ROOT_CLEANUP_NONINTERACTIVE:-}" == 1 ]]; then
+            sudo_command+=(-n)
+        fi
+        "${sudo_command[@]}" -- "$@"
         return
     fi
     if [[ "$LANG_CHOICE" == "zh-CN" ]]; then
@@ -219,9 +251,11 @@ trusted_system_command() {
         install) candidates=(/usr/bin/install /bin/install) ;;
         chmod) candidates=(/usr/bin/chmod /bin/chmod) ;;
         mkdir) candidates=(/usr/bin/mkdir /bin/mkdir) ;;
-        cp) candidates=(/usr/bin/cp /bin/cp) ;;
         rm) candidates=(/usr/bin/rm /bin/rm) ;;
-        rmdir) candidates=(/usr/bin/rmdir /bin/rmdir) ;;
+        mv) candidates=(/usr/bin/mv /bin/mv) ;;
+        sudo) candidates=(/usr/bin/sudo /bin/sudo) ;;
+        env) candidates=(/usr/bin/env /bin/env) ;;
+        bash) candidates=(/bin/bash /usr/bin/bash) ;;
         apt-get) candidates=(/usr/bin/apt-get /bin/apt-get) ;;
         sha256sum) candidates=(/usr/bin/sha256sum /bin/sha256sum) ;;
         shasum) candidates=(/usr/bin/shasum) ;;
@@ -239,8 +273,7 @@ trusted_system_command() {
 
 cleanup_root_stage() {
     local dir="${ROOT_STAGE_DIR:-}"
-    local path="${ROOT_STAGE_PATH:-}"
-    local rm_path rmdir_path
+    local rm_path
 
     [[ -n "$dir" ]] || return 0
     case "$dir" in
@@ -251,15 +284,19 @@ cleanup_root_stage() {
             ;;
     esac
 
-    if ! rm_path=$(trusted_system_command rm) \
-        || ! rmdir_path=$(trusted_system_command rmdir); then
+    if [[ ! -d "$dir" ]]; then
+        ROOT_STAGE_PATH=""
+        ROOT_STAGE_DIR=""
+        return 0
+    fi
+    if ! rm_path=$(trusted_system_command rm); then
         warn "Cannot clean privileged staging: trusted coreutils are unavailable."
         return 1
     fi
-    if [[ -n "$path" ]]; then
-        run_as_root "$rm_path" -f -- "$path" || true
+    if ! ROOT_CLEANUP_NONINTERACTIVE=1 run_as_root "$rm_path" -rf -- "$dir"; then
+        warn "Could not remove privileged staging directory ${dir} without asking for credentials."
+        return 1
     fi
-    run_as_root "$rmdir_path" -- "$dir" || true
     ROOT_STAGE_PATH=""
     ROOT_STAGE_DIR=""
 }
@@ -332,6 +369,60 @@ expose_root_stage_for_user_execution() {
         || die "Failed to make the staged binary executable by target users."
     run_as_root "$chmod_path" 0711 "$ROOT_STAGE_DIR" \
         || die "Failed to make the staging directory traversable by target users."
+}
+
+run_full_provisioning() {
+    local env_path bash_path sudo_path rm_path
+    env_path=$(trusted_system_command env) || die "Trusted env is unavailable."
+    if [[ $(current_euid) -eq 0 ]]; then
+        run_with_tty "$env_path" "$@" "$ROOT_STAGE_PATH"
+        return
+    fi
+
+    sudo_path=$(trusted_system_command sudo) || die "Trusted sudo is unavailable."
+    bash_path=$(trusted_system_command bash) || die "Trusted bash is unavailable."
+    rm_path=$(trusted_system_command rm) || die "Trusted rm is unavailable."
+    # Clean up in the same sudo invocation so a long provisioning run does
+    # not need another authentication prompt.
+    run_with_tty "$sudo_path" -- "$bash_path" -p -c '
+        set -eu
+        stage_dir=$1
+        rm_path=$2
+        shift 2
+        trap '\''"$rm_path" -rf -- "$stage_dir"'\'' EXIT
+        "$@"
+    ' sys-bootstrap "$ROOT_STAGE_DIR" "$rm_path" "$env_path" "$@" "$ROOT_STAGE_PATH"
+}
+
+persist_settings() {
+    local config_dir="$1"
+    local bash_path mktemp_path mkdir_path chmod_path mv_path rm_path
+    bash_path=$(trusted_system_command bash) || die "Trusted bash is unavailable."
+    mktemp_path=$(trusted_system_command mktemp) || die "Trusted mktemp is unavailable."
+    mkdir_path=$(trusted_system_command mkdir) || die "Trusted mkdir is unavailable."
+    chmod_path=$(trusted_system_command chmod) || die "Trusted chmod is unavailable."
+    mv_path=$(trusted_system_command mv) || die "Trusted mv is unavailable."
+    rm_path=$(trusted_system_command rm) || die "Trusted rm is unavailable."
+
+    run_as_root "$bash_path" -p -c '
+        set -eu
+        config_dir=$1 lang_choice=$2 apt_mirror=$3
+        mktemp_path=$4 mkdir_path=$5 chmod_path=$6 mv_path=$7 rm_path=$8
+        umask 077
+        "$mkdir_path" -m 0755 -p -- "$config_dir"
+        if [[ -L "$config_dir" ]]; then
+            printf "Refusing a symlinked settings directory: %s\n" "$config_dir" >&2
+            exit 1
+        fi
+        tmp_config=""
+        trap '\''[[ -z "$tmp_config" ]] || "$rm_path" -f -- "$tmp_config"'\'' EXIT
+        tmp_config=$("$mktemp_path" "${config_dir}/.config.env.XXXXXX")
+        printf "lang=%s\napt_mirror=%s\n" "$lang_choice" "$apt_mirror" > "$tmp_config"
+        "$chmod_path" -- 0644 "$tmp_config"
+        "$mv_path" -fT -- "$tmp_config" "${config_dir}/config.env"
+        tmp_config=""
+    ' sys-bootstrap "$config_dir" "$LANG_CHOICE" "${APT_MIRROR:-default}" \
+        "$mktemp_path" "$mkdir_path" "$chmod_path" "$mv_path" "$rm_path"
 }
 
 # --- Language Selection ---
@@ -579,7 +670,7 @@ choose_run_mode() {
 
 # Install or run
 install_or_run() {
-    local choice
+    local choice env_path
 
     echo ""
     if [[ "$LANG_CHOICE" == "zh-CN" ]]; then
@@ -587,7 +678,7 @@ install_or_run() {
         echo "======================="
         echo ""
         echo "选择安装方式："
-        echo "  1) 临时运行（可选用户级工具模式，无需 root）"
+        echo "  1) 临时运行（默认，可选用户级工具模式，无需 root）"
         echo "  2) 安装到 ${INSTALL_DIR}（$(root_required_label)）"
         echo ""
         echo "Root 权限：$(root_access_label)"
@@ -598,7 +689,7 @@ install_or_run() {
         echo "======================="
         echo ""
         echo "Choose installation method:"
-        echo "  1) Run temporarily (user-level tools mode available, no root needed)"
+        echo "  1) Run temporarily (default, user-level tools mode available, no root needed)"
         echo "  2) Install to ${INSTALL_DIR} ($(root_required_label))"
         echo ""
         echo "Root access: $(root_access_label)"
@@ -607,15 +698,9 @@ install_or_run() {
     fi
 
     # Build environment variables for the binary
-    local env_args=()
-    if [[ "$LANG_CHOICE" == "zh-CN" ]]; then
-        env_args+=("SYS_BOOTSTRAP_LANG=zh-CN")
-    fi
-    if [[ -n "$APT_MIRROR" ]]; then
-        env_args+=("SYS_BOOTSTRAP_APT_MIRROR=${APT_MIRROR}")
-    fi
+    local env_args=("SYS_BOOTSTRAP_LANG=${LANG_CHOICE}" "SYS_BOOTSTRAP_APT_MIRROR=${APT_MIRROR:-default}")
 
-    case "$choice" in
+    case "${choice:-1}" in
         1)
             choose_run_mode
             if [[ "$RUN_MODE" == "user" ]]; then
@@ -626,7 +711,8 @@ install_or_run() {
                     info "Running in user-level tools mode (no sudo needed)..."
                 fi
                 env_args+=("SYS_BOOTSTRAP_RUN_MODE=user")
-                run_with_tty env "${env_args[@]}" "$DOWNLOAD_PATH"
+                env_path=$(trusted_system_command env) || die "Trusted env is unavailable."
+                run_with_tty "$env_path" "${env_args[@]}" "$DOWNLOAD_PATH"
                 cleanup_download_dir
                 maybe_reload_shell_after_temp_run
             else
@@ -654,11 +740,7 @@ install_or_run() {
                 fi
                 stage_verified_binary_as_root
                 expose_root_stage_for_user_execution
-                if [[ $(current_euid) -eq 0 ]]; then
-                    run_with_tty env "${env_args[@]}" "$ROOT_STAGE_PATH"
-                else
-                    run_with_tty sudo env "${env_args[@]}" "$ROOT_STAGE_PATH"
-                fi
+                run_full_provisioning "${env_args[@]}"
                 cleanup_download_dir
                 maybe_reload_shell_after_temp_run
             fi
@@ -687,31 +769,8 @@ install_or_run() {
 
             # Persist settings to system config
             local config_dir="/etc/sys-bootstrap"
+            persist_settings "$config_dir"
             local config_file="${config_dir}/config.env"
-            local config_content="lang=${LANG_CHOICE}"
-            if [[ -n "$APT_MIRROR" ]]; then
-                config_content="${config_content}
-apt_mirror=${APT_MIRROR}"
-            else
-                config_content="${config_content}
-apt_mirror=default"
-            fi
-            local mkdir_path cp_path config_chmod_path
-            mkdir_path=$(trusted_system_command mkdir) \
-                || die "Cannot persist settings: trusted mkdir is unavailable."
-            cp_path=$(trusted_system_command cp) \
-                || die "Cannot persist settings: trusted cp is unavailable."
-            config_chmod_path=$(trusted_system_command chmod) \
-                || die "Cannot persist settings: trusted chmod is unavailable."
-            run_as_root "$mkdir_path" -p "${config_dir}"
-            local tmp_config
-            tmp_config=$(mktemp "/tmp/sys-bootstrap-config.XXXXXX") || die "Failed to create temporary config file."
-            trap 'rm -f "${tmp_config}"' RETURN
-            printf '%s\n' "${config_content}" > "${tmp_config}"
-            run_as_root "$cp_path" "${tmp_config}" "${config_file}"
-            run_as_root "$config_chmod_path" 0644 "${config_file}"
-            rm -f "${tmp_config}"
-            trap - RETURN
 
             if [[ "$LANG_CHOICE" == "zh-CN" ]]; then
                 info "已安装到 ${INSTALL_DIR}/${BINARY}"
