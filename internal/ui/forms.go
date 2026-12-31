@@ -195,9 +195,9 @@ func UserConfigForm(cfg *types.Config) error {
 	passwordlessSudo := true
 	if state, err := modules.LookupUserState(cfg.NewUsername); err == nil && state.Exists {
 		switch state.Shell {
-		case "/bin/bash":
+		case "/bin/bash", "/usr/bin/bash":
 			shell = "bash"
-		case "/bin/zsh":
+		case "/bin/zsh", "/usr/bin/zsh":
 			shell = "zsh"
 		}
 		cfg.UserAddSudo = state.InSudoGroup

@@ -595,7 +595,7 @@ func syncExistingFail2banSSHDPort(ctx context.Context, port int, log *logging.Lo
 		}
 		return cause
 	}
-	if err := validateFail2banConfig("fail2ban configuration validation failed after SSH port change"); err != nil {
+	if err := validateFail2banConfig(ctx, "fail2ban configuration validation failed after SSH port change"); err != nil {
 		return restore(err)
 	}
 	if serviceWasActive {

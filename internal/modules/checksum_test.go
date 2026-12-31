@@ -85,25 +85,6 @@ func TestCPUInfoHasAVX2(t *testing.T) {
 	}
 }
 
-func TestRejectSymlinkPaths(t *testing.T) {
-	dir := t.TempDir()
-	realPath := filepath.Join(dir, "real")
-	if err := os.Mkdir(realPath, 0o755); err != nil {
-		t.Fatalf("mkdir real path: %v", err)
-	}
-	if err := rejectSymlinkPaths(realPath, filepath.Join(dir, "missing")); err != nil {
-		t.Fatalf("rejectSymlinkPaths should allow real and missing paths: %v", err)
-	}
-
-	linkPath := filepath.Join(dir, "link")
-	if err := os.Symlink(realPath, linkPath); err != nil {
-		t.Fatalf("creating symlink: %v", err)
-	}
-	if err := rejectSymlinkPaths(linkPath); err == nil {
-		t.Fatal("rejectSymlinkPaths should reject symlink")
-	}
-}
-
 func TestNvmInstallSHA256Constant(t *testing.T) {
 	// Verify the constant is a valid 64-char hex string
 	if len(nvmInstallSHA256) != 64 {

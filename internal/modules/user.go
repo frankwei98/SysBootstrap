@@ -182,17 +182,17 @@ func (m *UserModule) Run(ctx context.Context, sys *system.Context, cfg *types.Co
 	}
 
 	log.Infof("Creating user %s (shell: %s)...", username, shell)
-	if res, err := system.Run("useradd", "-m", "-s", shell, username); err != nil || res.ExitCode != 0 {
-		return system.FormatCommandError(fmt.Sprintf("failed to create user %s", username), res, err)
+	if res, err := system.RunWithContext(ctx, "useradd", "-m", "-s", shell, username); err != nil || res == nil || res.ExitCode != 0 {
+		return formatCommandErrorForContext(ctx, fmt.Sprintf("failed to create user %s", username), res, err)
 	}
 	log.Successf("User %s created", username)
 
 	if cfg.UserAddSudo {
-		if res, err := system.Run("usermod", "-aG", "sudo", username); err != nil || res.ExitCode != 0 {
-			return system.FormatCommandError(fmt.Sprintf("failed to add %s to sudo group", username), res, err)
+		if res, err := system.RunWithContext(ctx, "usermod", "-aG", "sudo", username); err != nil || res == nil || res.ExitCode != 0 {
+			return formatCommandErrorForContext(ctx, fmt.Sprintf("failed to add %s to sudo group", username), res, err)
 		}
 		log.Successf("%s added to sudo group", username)
-		if err := m.configureSudo(username, cfg, log); err != nil {
+		if err := m.configureSudo(ctx, username, cfg, log); err != nil {
 			return err
 		}
 	}
@@ -246,8 +246,8 @@ func (m *UserModule) supplementUser(ctx context.Context, username string, cfg *t
 	shell := desiredUserShell(cfg)
 	if desired.NeedsShellUpdate && state.Shell != "" && state.Shell != shell {
 		log.Infof("Updating login shell for %s to %s...", username, shell)
-		if res, err := system.Run("usermod", "-s", shell, username); err != nil || res.ExitCode != 0 {
-			return system.FormatCommandError(fmt.Sprintf("failed to update login shell for %s", username), res, err)
+		if res, err := system.RunWithContext(ctx, "usermod", "-s", shell, username); err != nil || res == nil || res.ExitCode != 0 {
+			return formatCommandErrorForContext(ctx, fmt.Sprintf("failed to update login shell for %s", username), res, err)
 		}
 		log.Successf("Login shell updated for %s", username)
 	}
@@ -255,12 +255,12 @@ func (m *UserModule) supplementUser(ctx context.Context, username string, cfg *t
 	if cfg.UserAddSudo {
 		if !desired.NeedsSudoGroup {
 			log.Info("User already in sudo group, skipping")
-		} else if res, err := system.Run("usermod", "-aG", "sudo", username); err != nil || res.ExitCode != 0 {
-			return system.FormatCommandError(fmt.Sprintf("could not add %s to sudo group", username), res, err)
+		} else if res, err := system.RunWithContext(ctx, "usermod", "-aG", "sudo", username); err != nil || res == nil || res.ExitCode != 0 {
+			return formatCommandErrorForContext(ctx, fmt.Sprintf("could not add %s to sudo group", username), res, err)
 		} else {
 			log.Successf("%s added to sudo group", username)
 		}
-		if err := m.configureSudo(username, cfg, log); err != nil {
+		if err := m.configureSudo(ctx, username, cfg, log); err != nil {
 			return err
 		}
 	}
@@ -275,13 +275,13 @@ func (m *UserModule) supplementUser(ctx context.Context, username string, cfg *t
 	return nil
 }
 
-func (m *UserModule) configureSudo(username string, cfg *types.Config, log *logging.Logger) error {
+func (m *UserModule) configureSudo(ctx context.Context, username string, cfg *types.Config, log *logging.Logger) error {
 	if cfg.UserPasswordlessSudo {
 		if passwordlessSudoEnabled(username) {
 			log.Info("Passwordless sudo already enabled, skipping")
 			return nil
 		}
-		if err := writePasswordlessSudo(username); err != nil {
+		if err := writePasswordlessSudo(ctx, username); err != nil {
 			return err
 		}
 		log.Successf("Passwordless sudo enabled for %s", username)
@@ -322,7 +322,7 @@ func sudoersFile(username string) string {
 	return filepath.Join(sudoersDir, "sys-bootstrap-"+username)
 }
 
-func writePasswordlessSudo(username string) error {
+func writePasswordlessSudo(ctx context.Context, username string) error {
 	path := sudoersFile(username)
 	content := fmt.Sprintf("%s ALL=(ALL) NOPASSWD: ALL\n", username)
 
@@ -343,12 +343,16 @@ func writePasswordlessSudo(username string) error {
 		_ = tmpFile.Close()
 		return fmt.Errorf("failed to write sudoers rule: %w", err)
 	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("failed to sync sudoers rule: %w", err)
+	}
 	if err := tmpFile.Close(); err != nil {
 		return fmt.Errorf("failed to close sudoers rule: %w", err)
 	}
 	if system.CommandExists("visudo") {
-		if res, err := system.Run("visudo", "-cf", tmp); err != nil || res.ExitCode != 0 {
-			return system.FormatCommandError(fmt.Sprintf("invalid sudoers rule for %s", username), res, err)
+		if res, err := system.RunWithContext(ctx, "visudo", "-cf", tmp); err != nil || res == nil || res.ExitCode != 0 {
+			return formatCommandErrorForContext(ctx, fmt.Sprintf("invalid sudoers rule for %s", username), res, err)
 		}
 	}
 	if err := os.Rename(tmp, path); err != nil {
@@ -376,7 +380,9 @@ func (m *UserModule) writeSSHKey(ctx context.Context, username string, cfg *type
 	var keyContent string
 	var err error
 
+	fromGitHub := false
 	if cfg.UserKeySource == "github" && cfg.UserGitHubUser != "" {
+		fromGitHub = true
 		if strings.TrimSpace(cfg.UserGitHubKeys) != "" {
 			keyContent = cfg.UserGitHubKeys
 			log.Infof("Using reviewed SSH keys for GitHub user %s...", cfg.UserGitHubUser)
@@ -387,7 +393,6 @@ func (m *UserModule) writeSSHKey(ctx context.Context, username string, cfg *type
 				return fmt.Errorf("failed to fetch GitHub keys for %s: %w", cfg.UserGitHubUser, err)
 			}
 		}
-		log.Successf("Using %d SSH key(s) from GitHub user %s", len(strings.Split(strings.TrimSpace(keyContent), "\n")), cfg.UserGitHubUser)
 	} else if cfg.UserPublicKey != "" {
 		keyContent = cfg.UserPublicKey
 	} else {
@@ -398,6 +403,9 @@ func (m *UserModule) writeSSHKey(ctx context.Context, username string, cfg *type
 	validLines, err := validateKeyLines(keyContent)
 	if err != nil {
 		return fmt.Errorf("key validation failed: %w", err)
+	}
+	if fromGitHub {
+		log.Successf("Using %d SSH key(s) from GitHub user %s", len(validLines), cfg.UserGitHubUser)
 	}
 
 	// Resolve home from passwd

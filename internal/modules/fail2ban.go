@@ -152,7 +152,7 @@ func (m *Fail2banModule) Run(ctx context.Context, sys *system.Context, cfg *type
 	}
 
 	log.Info("Validating fail2ban configuration before service changes...")
-	if err := validateFail2banConfig("fail2ban configuration validation failed before service changes"); err != nil {
+	if err := validateFail2banConfig(ctx, "fail2ban configuration validation failed before service changes"); err != nil {
 		return fail2banErrorWithRollback(err, journal)
 	}
 
@@ -161,8 +161,8 @@ func (m *Fail2banModule) Run(ctx context.Context, sys *system.Context, cfg *type
 	enabled, active := fail2banUnitEnabled(), fail2banServiceActive()
 	if !enabled || !active {
 		log.Info("Enabling fail2ban service...")
-		if res, err := system.Run("systemctl", "enable", "--now", "fail2ban"); err != nil || res == nil || res.ExitCode != 0 {
-			primaryErr := system.FormatCommandError("failed to enable fail2ban service", res, err)
+		if res, err := system.RunWithContext(ctx, "systemctl", "enable", "--now", "fail2ban"); err != nil || res == nil || res.ExitCode != 0 {
+			primaryErr := formatCommandErrorForContext(ctx, "failed to enable fail2ban service", res, err)
 			return fail2banErrorWithRollback(primaryErr, journal)
 		}
 		log.Success("fail2ban service enabled")
@@ -171,8 +171,8 @@ func (m *Fail2banModule) Run(ctx context.Context, sys *system.Context, cfg *type
 	// A running service needs a restart to pick up a changed jail.
 	if active && (!jailConfigured || enabled || len(missingPackages) > 0) {
 		log.Info("Restarting fail2ban service...")
-		if res, err := system.Run("systemctl", "restart", "fail2ban"); err != nil || res == nil || res.ExitCode != 0 {
-			primaryErr := system.FormatCommandError("failed to restart fail2ban service", res, err)
+		if res, err := system.RunWithContext(ctx, "systemctl", "restart", "fail2ban"); err != nil || res == nil || res.ExitCode != 0 {
+			primaryErr := formatCommandErrorForContext(ctx, "failed to restart fail2ban service", res, err)
 			return fail2banErrorWithRollback(primaryErr, journal)
 		}
 		log.Success("fail2ban service restarted")
@@ -239,6 +239,8 @@ func rollbackFail2banTransaction(journal *fail2banTransactionJournal) error {
 	if journal == nil {
 		return nil
 	}
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	var rollbackErrs []error
 	if journal.hadManagedJail {
 		if err := system.WriteFileAtomicallyWithOwnerAndXattrs(
@@ -256,28 +258,28 @@ func rollbackFail2banTransaction(journal *fail2banTransactionJournal) error {
 	}
 
 	if journal.serviceWasActive {
-		if res, err := system.Run("systemctl", "restart", "fail2ban"); err != nil || res == nil || res.ExitCode != 0 {
+		if res, err := system.RunWithContext(cleanupCtx, "systemctl", "restart", "fail2ban"); err != nil || res == nil || res.ExitCode != 0 {
 			restartErr := system.FormatCommandError("restart restored fail2ban service", res, err)
-			if startRes, startErr := system.Run("systemctl", "start", "fail2ban"); startErr != nil || startRes == nil || startRes.ExitCode != 0 {
+			if startRes, startErr := system.RunWithContext(cleanupCtx, "systemctl", "start", "fail2ban"); startErr != nil || startRes == nil || startRes.ExitCode != 0 {
 				rollbackErrs = append(rollbackErrs, errors.Join(
 					fmt.Errorf("restore active fail2ban service: %w", restartErr),
 					system.FormatCommandError("start restored fail2ban service", startRes, startErr),
 				))
 			}
 		}
-	} else if fail2banServiceActive() {
-		if res, err := system.Run("systemctl", "stop", "fail2ban"); err != nil || res == nil || res.ExitCode != 0 {
+	} else if fail2banServiceActiveContext(cleanupCtx) {
+		if res, err := system.RunWithContext(cleanupCtx, "systemctl", "stop", "fail2ban"); err != nil || res == nil || res.ExitCode != 0 {
 			rollbackErrs = append(rollbackErrs, system.FormatCommandError("restore inactive fail2ban service", res, err))
 		}
 	}
 
-	currentlyEnabled := fail2banUnitEnabled()
+	currentlyEnabled := fail2banUnitEnabledContext(cleanupCtx)
 	if journal.serviceWasEnabled && !currentlyEnabled {
-		if res, err := system.Run("systemctl", "enable", "fail2ban"); err != nil || res == nil || res.ExitCode != 0 {
+		if res, err := system.RunWithContext(cleanupCtx, "systemctl", "enable", "fail2ban"); err != nil || res == nil || res.ExitCode != 0 {
 			rollbackErrs = append(rollbackErrs, system.FormatCommandError("restore enabled fail2ban service", res, err))
 		}
 	} else if !journal.serviceWasEnabled && currentlyEnabled {
-		if res, err := system.Run("systemctl", "disable", "fail2ban"); err != nil || res == nil || res.ExitCode != 0 {
+		if res, err := system.RunWithContext(cleanupCtx, "systemctl", "disable", "fail2ban"); err != nil || res == nil || res.ExitCode != 0 {
 			rollbackErrs = append(rollbackErrs, system.FormatCommandError("restore disabled fail2ban service", res, err))
 		}
 	}
@@ -289,10 +291,14 @@ func fail2banServiceEnabled() bool {
 }
 
 func fail2banUnitEnabled() bool {
+	return fail2banUnitEnabledContext(context.Background())
+}
+
+func fail2banUnitEnabledContext(ctx context.Context) bool {
 	if !system.CommandExists("systemctl") {
 		return false
 	}
-	enabledRes, err := system.Run("systemctl", "is-enabled", "fail2ban")
+	enabledRes, err := system.RunWithContext(ctx, "systemctl", "is-enabled", "fail2ban")
 	if err != nil || enabledRes == nil || enabledRes.ExitCode != 0 || strings.TrimSpace(enabledRes.Stdout) != "enabled" {
 		return false
 	}
@@ -300,10 +306,14 @@ func fail2banUnitEnabled() bool {
 }
 
 func fail2banServiceActive() bool {
+	return fail2banServiceActiveContext(context.Background())
+}
+
+func fail2banServiceActiveContext(ctx context.Context) bool {
 	if !system.CommandExists("systemctl") {
 		return false
 	}
-	activeRes, err := system.Run("systemctl", "is-active", "fail2ban")
+	activeRes, err := system.RunWithContext(ctx, "systemctl", "is-active", "fail2ban")
 	return err == nil && activeRes != nil && activeRes.ExitCode == 0 && strings.TrimSpace(activeRes.Stdout) == "active"
 }
 
@@ -473,9 +483,9 @@ func validateFail2banPolicy(cfg *types.Config) error {
 	return nil
 }
 
-func validateFail2banConfig(action string) error {
-	if res, err := system.Run("fail2ban-client", "-d"); err != nil || res == nil || res.ExitCode != 0 {
-		return system.FormatCommandError(action, res, err)
+func validateFail2banConfig(ctx context.Context, action string) error {
+	if res, err := system.RunWithContext(ctx, "fail2ban-client", "-d"); err != nil || res == nil || res.ExitCode != 0 {
+		return formatCommandErrorForContext(ctx, action, res, err)
 	}
 	return nil
 }
