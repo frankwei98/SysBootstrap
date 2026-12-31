@@ -482,7 +482,7 @@ func ModuleCmd(ctx context.Context, registry *modules.Registry, moduleID string)
 		return fmt.Errorf("module %s failed; see warning output above", m.Name())
 	}
 
-	if needsShellReloadHint(append(append([]string{}, missing...), moduleID)) {
+	if result.ModuleCompleted("node") || result.ModuleCompleted("ai") {
 		log.Warnf(i18n.T("shell_reload_hint"), shellReloadCommand())
 	}
 	return nil
@@ -527,15 +527,6 @@ func missingDependenciesForModule(
 		}
 	}
 	return missing, nil
-}
-
-func needsShellReloadHint(moduleIDs []string) bool {
-	for _, id := range moduleIDs {
-		if id == "node" || id == "ai" {
-			return true
-		}
-	}
-	return false
 }
 
 func shellReloadCommand() string {
