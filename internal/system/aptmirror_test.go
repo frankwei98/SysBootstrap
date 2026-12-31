@@ -62,6 +62,21 @@ func TestRewriteListLine_Debian(t *testing.T) {
 			"deb-src https://mirrors.cernet.edu.cn/debian bookworm main",
 		},
 		{
+			"tabs and extra spaces",
+			"\tdeb-src\t [arch=arm64]  http://deb.debian.org/debian/\tbookworm main",
+			"\tdeb-src\t [arch=arm64]  https://mirrors.cernet.edu.cn/debian/\tbookworm main",
+		},
+		{
+			"similar archive unchanged",
+			"deb http://deb.debian.org/debian-debug bookworm-debug main",
+			"deb http://deb.debian.org/debian-debug bookworm-debug main",
+		},
+		{
+			"Ubuntu ports security suite unchanged",
+			"deb http://ports.ubuntu.com/ubuntu-ports/ noble-security main",
+			"deb http://ports.ubuntu.com/ubuntu-ports/ noble-security main",
+		},
+		{
 			"debian security unchanged",
 			"deb http://security.debian.org/debian-security bookworm-security main",
 			"deb http://security.debian.org/debian-security bookworm-security main",
@@ -250,6 +265,25 @@ Components: main
 	}
 }
 
+func TestRewriteSourcesContent_UbuntuPortsSecuritySuite(t *testing.T) {
+	release := "Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports/\nSuites: noble noble-updates\nComponents: main\n"
+	security := "Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports/\nSuites: noble-security\nComponents: main\n"
+	mixed := "Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports/\nSuites: noble\n noble-security\nComponents: main\n"
+	input := release + "\n" + security + "\n" + mixed
+	want := strings.Replace(release, "http://ports.ubuntu.com/", "https://mirrors.cernet.edu.cn/", 1) + "\n" + security + "\n" + mixed
+	if got := rewriteSourcesContent(input); got != want {
+		t.Errorf("APT ports rewrite = %q, want %q", got, want)
+	}
+}
+
+func TestRewriteSourcesContent_MatchesWholeURI(t *testing.T) {
+	input := "Types: deb\nURIs: http://deb.debian.org/debian-debug\n http://deb.debian.org/debian/\nSuites: bookworm\n"
+	want := "Types: deb\nURIs: http://deb.debian.org/debian-debug\n https://mirrors.cernet.edu.cn/debian/\nSuites: bookworm\n"
+	if got := rewriteSourcesContent(input); got != want {
+		t.Errorf("APT URI rewrite = %q, want %q", got, want)
+	}
+}
+
 func TestSwitchListFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sources.list")
@@ -259,7 +293,7 @@ func TestSwitchListFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	changed, bk, err := switchListFile(path)
+	changed, bk, err := switchAPTSourceFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,9 +319,9 @@ func TestSwitchListFile_PreservesLinesLargerThanScannerLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	changed, _, err := switchListFile(path)
+	changed, _, err := switchAPTSourceFile(path)
 	if err != nil {
-		t.Fatalf("switchListFile() failed: %v", err)
+		t.Fatalf("switchAPTSourceFile() failed: %v", err)
 	}
 	if !changed {
 		t.Fatal("expected official source to be rewritten")
@@ -308,7 +342,7 @@ func TestSwitchListFile_RejectsOversizedLineWithoutChangingFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	changed, _, err := switchListFile(path)
+	changed, _, err := switchAPTSourceFile(path)
 	if err == nil {
 		t.Fatal("expected an oversized source line to be rejected")
 	}
@@ -389,7 +423,7 @@ func TestSwitchListFile_NoChange(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	changed, _, err := switchListFile(path)
+	changed, _, err := switchAPTSourceFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -407,7 +441,7 @@ func TestSwitchListFile_ThirdParty(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	changed, _, err := switchListFile(path)
+	changed, _, err := switchAPTSourceFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,7 +459,7 @@ func TestSwitchSourcesFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	changed, _, err := switchSourcesFile(path)
+	changed, _, err := switchAPTSourceFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,7 +482,7 @@ func TestSwitchSourcesFile_SecurityUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	changed, _, err := switchSourcesFile(path)
+	changed, _, err := switchAPTSourceFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -484,9 +518,9 @@ func TestSwitchAPTMirrorToCernet_Integration(t *testing.T) {
 
 	// We can't call SwitchAPTMirrorToCernet directly because it uses
 	// hardcoded /etc/apt paths. Instead test the individual functions.
-	changed1, _, _ := switchListFile(sourcesList)
-	changed2, _, _ := switchListFile(extraList)
-	changed3, _, _ := switchSourcesFile(extraSources)
+	changed1, _, _ := switchAPTSourceFile(sourcesList)
+	changed2, _, _ := switchAPTSourceFile(extraList)
+	changed3, _, _ := switchAPTSourceFile(extraSources)
 
 	if !changed1 {
 		t.Error("sources.list should be changed")
@@ -540,7 +574,7 @@ func TestRestoreAll(t *testing.T) {
 	os.WriteFile(path, []byte(original), 0o644)
 
 	// Modify the file
-	switchListFile(path)
+	switchAPTSourceFile(path)
 
 	modified, _ := os.ReadFile(path)
 	if string(modified) == original {
@@ -595,15 +629,24 @@ func TestSwitchSourcesFileRollbackRestoresOwnershipAndExtendedAttributes(t *test
 		t.Fatal("cannot inspect original source ownership")
 	}
 
-	changed, backup, err := switchSourcesFile(path)
+	changed, backup, err := switchAPTSourceFile(path)
 	if err != nil {
-		t.Fatalf("switchSourcesFile() failed: %v", err)
+		t.Fatalf("switchAPTSourceFile() failed: %v", err)
 	}
 	if !changed {
-		t.Fatal("switchSourcesFile() did not rewrite the source")
+		t.Fatal("switchAPTSourceFile() did not rewrite the source")
 	}
 	if backup.uid != int(originalStat.Uid) || backup.gid != int(originalStat.Gid) {
 		t.Fatalf("backup owner = %d:%d, want %d:%d", backup.uid, backup.gid, originalStat.Uid, originalStat.Gid)
+	}
+	f, err = os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewrittenXattrs, err := CaptureFileXattrs(f)
+	_ = f.Close()
+	if err != nil || string(rewrittenXattrs[xattrName]) != string(xattrValue) {
+		t.Fatalf("rewritten source lost xattr %q: %v (%v)", xattrName, rewrittenXattrs, err)
 	}
 	if os.Geteuid() == 0 {
 		if err := os.Chown(path, int(originalStat.Uid)+1, int(originalStat.Gid)+1); err != nil {
@@ -653,9 +696,11 @@ func TestSwitchSourcesFileRollbackRestoresOwnershipAndExtendedAttributes(t *test
 func TestBackupFile_PreservesMode(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.list")
-	os.WriteFile(path, []byte("test"), 0o755)
+	if err := os.WriteFile(path, []byte("deb http://deb.debian.org/debian stable main\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 
-	bk, err := backupFile(path)
+	_, bk, err := switchAPTSourceFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
