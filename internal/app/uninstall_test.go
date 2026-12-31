@@ -173,10 +173,10 @@ func TestPrintUserInfo_NoRootWarningForNonRootWithSudoUser(t *testing.T) {
 	if !strings.Contains(out, "User: testuser  UID: 1000  Home: /home/testuser") {
 		t.Fatalf("expected user info in output, got: %q", out)
 	}
-	if strings.Contains(out, "Running as root/sudo") {
+	if strings.Contains(out, "Running as root") {
 		t.Fatalf("did not expect root warning for non-root user, got: %q", out)
 	}
-	if strings.Contains(out, "SUDO_USER=frankwei") {
+	if strings.Contains(out, "Running via sudo for frankwei") {
 		t.Fatalf("did not expect SUDO_USER note for non-root user, got: %q", out)
 	}
 }
@@ -193,29 +193,26 @@ func TestPrintUserInfo_ShowsRootWarningForRoot(t *testing.T) {
 		PrintUserInfo(info)
 	})
 
-	if !strings.Contains(out, "Running as root/sudo") {
+	if !strings.Contains(out, "Running as root") {
 		t.Fatalf("expected root warning, got: %q", out)
 	}
 }
 
 func TestPrintUserInfo_ShowsSudoUserNoteForRootViaSudo(t *testing.T) {
 	info := &UserInfo{
-		Username: "root",
-		UID:      "0",
-		HomeDir:  "/root",
+		Username: "frankwei",
+		UID:      "1000",
+		HomeDir:  "/home/frankwei",
 		IsRoot:   true,
 		SudoUser: "frankwei",
 	}
 
-	out := captureStdout(t, func() {
-		PrintUserInfo(info)
-	})
-
-	if !strings.Contains(out, "Running as root/sudo") {
-		t.Fatalf("expected root warning, got: %q", out)
+	out := captureStdout(t, func() { PrintUserInfo(info) })
+	if !strings.Contains(out, "Running via sudo for frankwei; uninstall targets /home/frankwei") {
+		t.Fatalf("expected the invoking user's confirmed destination, got: %q", out)
 	}
-	if !strings.Contains(out, "SUDO_USER=frankwei") {
-		t.Fatalf("expected SUDO_USER note, got: %q", out)
+	if strings.Contains(out, "/root") {
+		t.Fatalf("uninstall output points to root's home: %q", out)
 	}
 }
 
@@ -1328,7 +1325,7 @@ func TestExecuteUninstall_CancellationPreservesEarlierFailures(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("ExecuteUninstall error = %v, want context deadline exceeded", err)
 	}
-	if !strings.Contains(err.Error(), "cannot remove first-package: no package manager available") {
+	if !strings.Contains(err.Error(), "cannot remove first-package: no supported package manager identified") {
 		t.Fatalf("ExecuteUninstall error = %v, want earlier package failure preserved", err)
 	}
 }
