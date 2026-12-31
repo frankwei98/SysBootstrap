@@ -174,13 +174,36 @@ func openPinnedRemovalDirAt(parent *os.File, name string, baseDevice uint64) (*o
 	return f, stat, nil
 }
 
-func removePinnedDirectoryContents(ctx context.Context, dir *os.File, baseDevice uint64) error {
+func removePinnedDirectoryContents(ctx context.Context, dir *os.File, baseDevice uint64) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	entries, err := dir.ReadDir(-1)
-	if err != nil {
+	if err != nil || len(entries) == 0 {
 		return err
+	}
+	// A non-root owner can remove entries from an installer cache that it
+	// made read-only. Change permissions on the pinned inode only and undo
+	// that change before unlinking it or returning an error.
+	if uid := os.Geteuid(); uid != 0 {
+		var stat unix.Stat_t
+		if err := unix.Fstat(int(dir.Fd()), &stat); err != nil {
+			return err
+		}
+		mode := uint32(stat.Mode) & 0o7777
+		if uint32(uid) == stat.Uid && mode&0o300 != 0o300 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := unix.Fchmod(int(dir.Fd()), mode|0o300); err != nil {
+				return fmt.Errorf("make owned directory writable: %w", err)
+			}
+			defer func() {
+				if restoreErr := unix.Fchmod(int(dir.Fd()), mode); restoreErr != nil {
+					err = errors.Join(err, fmt.Errorf("restore directory mode: %w", restoreErr))
+				}
+			}()
+		}
 	}
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {

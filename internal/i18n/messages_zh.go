@@ -158,8 +158,9 @@ var zhCNMessages = map[string]string{
 	// uninstall
 	"usage_uninstall":                 "  uninstall     卸载用户级软件\n",
 	"uninstall_user_info":             "用户：%s  UID：%s  主目录：%s",
-	"uninstall_root_warning":          "⚠ 以 root/sudo 身份运行 — 卸载目标为当前有效用户的主目录（通常为 /root）。",
-	"uninstall_sudo_user_info":        "检测到 SUDO_USER=%s，但卸载目标仍为当前有效用户的主目录。",
+	"uninstall_root_warning":          "当前以 root 运行，卸载目标是上方显示的 root 主目录。",
+	"uninstall_sudo_user_info":        "当前由 %s 通过 sudo 运行，卸载目标是 %s。",
+	"uninstall_manual_dir":            "自定义目录须手动清理：%s",
 	"uninstall_plan_title":            "卸载计划：",
 	"uninstall_plan_dirs":             "将删除的目录：",
 	"uninstall_plan_cmds":             "将执行的命令：",
