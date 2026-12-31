@@ -23,7 +23,6 @@ CHECKSUM_PATH=""
 VERIFIED_SHA256=""
 ROOT_STAGE_DIR=""
 ROOT_STAGE_PATH=""
-CHILD_PID=""
 
 # Colors
 RED='\033[0;31m'
@@ -64,28 +63,11 @@ require_tty() {
 }
 
 run_with_tty() {
-    local status=0
     if has_tty; then
-        "$@" < /dev/tty &
-    else
-        "$@" <&0 &
+        "$@" < /dev/tty
+        return
     fi
-    CHILD_PID=$!
-    wait "$CHILD_PID" || status=$?
-    CHILD_PID=""
-    return "$status"
-}
-
-terminate_install() {
-    local status="$1"
-    trap '' HUP INT TERM
-    if [[ -n "$CHILD_PID" ]]; then
-        # Give provisioning a chance to finish its rollback before removing
-        # an executable it may still need for its user helpers.
-        kill -TERM "$CHILD_PID" 2>/dev/null || true
-        wait "$CHILD_PID" || true
-    fi
-    exit "$status"
+    "$@"
 }
 
 shell_reload_command() {
@@ -147,9 +129,6 @@ init_download_paths() {
     local mktemp_path
     mktemp_path=$(trusted_system_command mktemp) || die "Trusted mktemp is unavailable."
     trap cleanup_download_dir EXIT
-    trap 'terminate_install 129' HUP
-    trap 'terminate_install 130' INT
-    trap 'terminate_install 143' TERM
     DOWNLOAD_DIR=$("$mktemp_path" -d "${tmp_base%/}/${BINARY}.XXXXXX") || die "Failed to create temporary download directory."
     DOWNLOAD_PATH="${DOWNLOAD_DIR}/${BINARY}"
     CHECKSUM_PATH="${DOWNLOAD_DIR}/${BINARY}.sha256"
@@ -598,7 +577,7 @@ verify_download() {
 
     checksum_url="https://github.com/${REPO}/releases/download/${VERSION}/${BINARY}_${platform}.sha256"
     rm -f "$CHECKSUM_PATH"
-    curl -fsSL --connect-timeout 15 --max-time 30 "$checksum_url" -o "$CHECKSUM_PATH" || die "Failed to fetch checksum from ${checksum_url} — cannot verify download without checksum."
+    curl -fsSL --connect-timeout 15 --max-time 30 --retry 2 "$checksum_url" -o "$CHECKSUM_PATH" || die "Failed to fetch checksum from ${checksum_url} — cannot verify download without checksum."
 
     expected_hash=$(awk '{print $1}' "$CHECKSUM_PATH")
     [[ -n "${expected_hash:-}" ]] || die "Checksum file is empty or malformed: ${checksum_url}"
@@ -767,7 +746,8 @@ install_or_run() {
             stage_verified_binary_as_root
             install_path=$(trusted_system_command install) \
                 || die "Cannot install binary: trusted install is unavailable."
-            run_as_root "$install_path" -m 0755 "$ROOT_STAGE_PATH" "${INSTALL_DIR}/${BINARY}"
+            run_as_root "$install_path" -d -m 0755 -- "${INSTALL_DIR}"
+            run_as_root "$install_path" -m 0755 -- "$ROOT_STAGE_PATH" "${INSTALL_DIR}/${BINARY}"
             cleanup_root_stage
 
             # Persist settings to system config

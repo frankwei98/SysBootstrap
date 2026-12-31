@@ -729,6 +729,30 @@ test_china_download_falls_back_to_github() {
     eval "$saved_verify_download"
 }
 
+test_run_with_tty_preserves_sigint_default() {
+    TEST_NAME="run_with_tty: preserves default SIGINT handling for foreground child"
+    reset_state
+    local script_dir result=""
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if command -v python3 >/dev/null 2>&1; then
+        result="$(bash -c '
+            source "$1"
+            has_tty() { return 1; }
+            run_with_tty python3 -c "import signal; print(signal.getsignal(signal.SIGINT))"
+        ' _ "${script_dir}/install.sh")"
+        assert_not_contains "$result" "SIG_IGN" \
+            "foreground child must not inherit SIG_IGN for SIGINT"
+    else
+        result="$(bash -c '
+            source "$1"
+            has_tty() { return 1; }
+            run_with_tty bash -c "trap -p INT"
+        ' _ "${script_dir}/install.sh")"
+        assert_not_contains "$result" "trap -- ''" \
+            "foreground child must not inherit ignored SIGINT trap"
+    fi
+}
+
 echo "Running install.sh tests..."
 echo ""
 
@@ -756,6 +780,7 @@ test_shell_reload_command_is_manual_friendly
 test_no_test_euid_in_production
 test_resolve_version_uses_only_github_metadata
 test_china_download_falls_back_to_github
+test_run_with_tty_preserves_sigint_default
 
 echo ""
 echo "Results: $PASS passed, $FAIL failed"
