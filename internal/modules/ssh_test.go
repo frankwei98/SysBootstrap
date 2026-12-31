@@ -1731,6 +1731,76 @@ func TestSSHDPreCheckChecksEarlierIncludesAndAliases(t *testing.T) {
 	}
 }
 
+func TestSSHDPreCheckHandlesMatchAllScopeReset(t *testing.T) {
+	env := newSSHRunTestEnvironment(t)
+	dropInDir := filepath.Dir(managedSSHDropIn)
+	cfg := &types.Config{SSHDisableRoot: true, SSHDisablePass: true}
+
+	allowed := "Match User git\nPasswordAuthentication yes\nMatch all\nInclude " + dropInDir + "/*.conf\n"
+	if err := os.WriteFile(env.configPath, []byte(allowed), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := sshdPreCheck(cfg); err != nil {
+		t.Fatalf("expected Match all to close conditional block before Include, got: %v", err)
+	}
+
+	blocked := "Match User git\nPasswordAuthentication no\nMatch all\nPermitRootLogin yes\nInclude " + dropInDir + "/*.conf\n"
+	if err := os.WriteFile(env.configPath, []byte(blocked), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := sshdPreCheck(cfg); err == nil {
+		t.Fatal("expected global directive after Match all and before Include to be rejected")
+	}
+}
+
+func TestSSHDPreCheckRejectsTildeInclude(t *testing.T) {
+	env := newSSHRunTestEnvironment(t)
+	if err := os.WriteFile(env.configPath, []byte("Include ~/.ssh/extra.conf\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := sshdPreCheck(&types.Config{})
+	if err == nil || !strings.Contains(err.Error(), "tilde-based") {
+		t.Fatalf("expected tilde-based Include error, got: %v", err)
+	}
+}
+
+func TestSSHConfigPathsSkipsDotfiles(t *testing.T) {
+	root := t.TempDir()
+	dropInDir := filepath.Join(root, "sshd_config.d")
+	if err := os.MkdirAll(dropInDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mainCfg := filepath.Join(root, "sshd_config")
+	visibleCfg := filepath.Join(dropInDir, "10-visible.conf")
+	hiddenCfg := filepath.Join(dropInDir, ".10-hidden.conf")
+	if err := os.WriteFile(mainCfg, []byte("Include "+dropInDir+"/*.conf\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(visibleCfg, []byte("Port 22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hiddenCfg, []byte("Port 2222\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	paths, err := sshConfigPaths(mainCfg)
+	if err != nil {
+		t.Fatalf("sshConfigPaths failed: %v", err)
+	}
+	foundVisible := false
+	for _, p := range paths {
+		if p == hiddenCfg {
+			t.Fatalf("sshConfigPaths unexpectedly included dotfile %s", hiddenCfg)
+		}
+		if p == visibleCfg {
+			foundVisible = true
+		}
+	}
+	if !foundVisible {
+		t.Fatalf("sshConfigPaths missing visible config %s in %v", visibleCfg, paths)
+	}
+}
+
 func TestSSHHardeningUsesExistingNonRootKey(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("test fixture uses the current non-root user's file ownership")

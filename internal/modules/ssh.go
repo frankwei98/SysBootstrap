@@ -865,28 +865,6 @@ func canonicalKeyFingerprint(ctx context.Context, key string) (string, error) {
 	return fields[1], nil
 }
 
-// extractFingerprint takes authorized_keys content and returns the fingerprint
-// of the first valid key, or "<unknown>" if parsing fails.
-func extractFingerprint(content string) string {
-	lines := strings.SplitN(content, "\n", 2)
-	if len(lines) == 0 || lines[0] == "" {
-		return "<unknown>"
-	}
-	if !ValidatePublicKey(lines[0]) {
-		return "<unknown>"
-	}
-	// Return a shortened representation of the key
-	parts := strings.Fields(lines[0])
-	if len(parts) >= 2 {
-		key := parts[1]
-		if len(key) > 40 {
-			key = key[:40] + "..."
-		}
-		return parts[0] + " " + key
-	}
-	return "<unknown>"
-}
-
 // lookupUser wraps os/user.Lookup for mockability in tests.
 var lookupUser = func(username string) (*user.User, error) {
 	return user.Lookup(username)
