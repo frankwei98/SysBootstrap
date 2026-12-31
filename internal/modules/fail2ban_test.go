@@ -178,6 +178,63 @@ func TestFail2banRejectsUnsafePolicyValues(t *testing.T) {
 	}
 }
 
+func TestFail2banInstallsMissingSystemdBackendForExistingJail(t *testing.T) {
+	originalJail, originalRunApt := fail2banManagedJailPath, fail2banRunAptFn
+	t.Cleanup(func() {
+		fail2banManagedJailPath, fail2banRunAptFn = originalJail, originalRunApt
+	})
+	fail2banManagedJailPath = filepath.Join(t.TempDir(), "jail.local")
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	writeFakeCommand(t, binDir, "dpkg-query", `#!/bin/sh
+if [ "$4" = fail2ban ]; then
+  echo installed
+else
+  exit 1
+fi
+`)
+	writeFakeCommand(t, binDir, "systemctl", `#!/bin/sh
+case "$1" in
+  is-enabled) echo enabled ;;
+  is-active) echo active ;;
+  restart) exit 0 ;;
+  *) exit 1 ;;
+esac
+`)
+	writeFakeCommand(t, binDir, "fail2ban-client", "#!/bin/sh\nexit 0\n")
+	var aptCalls []string
+	fail2banRunAptFn = func(_ context.Context, args ...string) (*system.Result, error) {
+		aptCalls = append(aptCalls, strings.Join(args, " "))
+		return &system.Result{}, nil
+	}
+	cfg := &types.Config{SSHPort: 22}
+	if err := writeFail2banManagedJail(cfg); err != nil {
+		t.Fatal(err)
+	}
+	m := NewFail2banModule()
+	ctx := context.Background()
+	sys := &system.Context{}
+	if check := m.Check(ctx, sys, cfg); check.Satisfied || !strings.Contains(check.Message, "python3-systemd") {
+		t.Fatalf("missing backend should leave work pending, got %#v", check)
+	}
+	steps, err := m.Plan(ctx, sys, cfg)
+	if err != nil || len(steps) != 2 || steps[0].Detail != "apt-get install python3-systemd" || steps[1].Detail != "systemctl restart fail2ban" {
+		t.Fatalf("expected backend install and jail restart, got %#v (%v)", steps, err)
+	}
+	t.Setenv("HOME", t.TempDir())
+	log, err := logging.New(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	if err := m.Run(ctx, sys, cfg, log); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(aptCalls, "\n"); got != "update -y\ninstall -y python3-systemd" {
+		t.Fatalf("unexpected apt calls:\n%s", got)
+	}
+}
+
 func TestWriteFail2banManagedJailPreservesAdministratorJailLocal(t *testing.T) {
 	dir := t.TempDir()
 	adminJail := filepath.Join(dir, "jail.local")
@@ -224,7 +281,7 @@ func TestWriteFail2banManagedJailIncludesSSHPort(t *testing.T) {
 		Fail2banFindTime: "5m",
 		Fail2banBanTime:  "30m",
 		Fail2banBackend:  "auto",
-		Fail2banIgnoreIP: "127.0.0.1/8 ::1 10.0.0.0/8",
+		Fail2banIgnoreIP: "127.0.0.1/8\n::1\t10.0.0.0/8",
 	}
 	if err := writeFail2banManagedJail(cfg); err != nil {
 		t.Fatalf("writeFail2banManagedJail failed: %v", err)

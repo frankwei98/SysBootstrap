@@ -52,17 +52,21 @@ func (m *Fail2banModule) RequiresRoot() bool     { return true }
 func (m *Fail2banModule) Dependencies() []string { return nil }
 
 func (m *Fail2banModule) Check(ctx context.Context, sys *system.Context, cfg *types.Config) CheckResult {
-	installed := system.DpkgInstalled("fail2ban")
+	missingPackages := fail2banMissingPackages(cfg)
 	serviceEnabled := fail2banServiceEnabled()
 	jailConfigured, summary := fail2banSSHDJailMatchesConfig(cfg)
-	if installed && serviceEnabled && jailConfigured {
+	if len(missingPackages) == 0 && serviceEnabled && jailConfigured {
 		return CheckResult{Satisfied: true, Message: "fail2ban installed. service enabled. " + summary}
+	}
+	packageStatus := "fail2ban installed"
+	if len(missingPackages) > 0 {
+		packageStatus = "missing packages: " + strings.Join(missingPackages, ", ")
 	}
 	return CheckResult{
 		Satisfied: false,
 		Message: fmt.Sprintf(
-			"fail2ban %s. service %s. %s",
-			boolWord(installed, "installed", "missing"),
+			"%s. service %s. %s",
+			packageStatus,
 			boolWord(serviceEnabled, "enabled", "disabled"),
 			summary,
 		),
@@ -74,8 +78,14 @@ func (m *Fail2banModule) Plan(ctx context.Context, sys *system.Context, cfg *typ
 		return nil, err
 	}
 	var steps []types.Step
-	if !system.DpkgInstalled("fail2ban") {
-		steps = append(steps, types.Step{Module: "fail2ban", Title: "Install fail2ban", Detail: "apt-get install fail2ban"})
+	missingPackages := fail2banMissingPackages(cfg)
+	if len(missingPackages) > 0 {
+		steps = append(steps, types.Step{
+			Module:      "fail2ban",
+			Title:       "Install fail2ban packages",
+			Detail:      "apt-get install " + strings.Join(missingPackages, " "),
+			RequiresAPT: true,
+		})
 	}
 	jailConfigured, _ := fail2banSSHDJailMatchesConfig(cfg)
 	if !jailConfigured {
@@ -102,8 +112,8 @@ func (m *Fail2banModule) Plan(ctx context.Context, sys *system.Context, cfg *typ
 	if !fail2banUnitEnabled() || !active {
 		steps = append(steps, types.Step{Module: "fail2ban", Title: "Enable fail2ban service", Detail: "systemctl enable --now fail2ban"})
 	}
-	if active && !jailConfigured {
-		steps = append(steps, types.Step{Module: "fail2ban", Title: "Restart fail2ban to load the updated jail", Detail: "systemctl restart fail2ban"})
+	if active && (!jailConfigured || len(missingPackages) > 0) {
+		steps = append(steps, types.Step{Module: "fail2ban", Title: "Restart fail2ban to load the configured jail", Detail: "systemctl restart fail2ban"})
 	}
 	return steps, nil
 }
@@ -118,15 +128,17 @@ func (m *Fail2banModule) Run(ctx context.Context, sys *system.Context, cfg *type
 		return err
 	}
 
-	if !system.DpkgInstalled("fail2ban") {
-		log.Info("Installing fail2ban...")
+	missingPackages := fail2banMissingPackages(cfg)
+	if len(missingPackages) > 0 {
+		log.Infof("Installing %s...", strings.Join(missingPackages, ", "))
 		if res, err := fail2banRunAptFn(ctx, "update", "-y"); err != nil || res == nil || res.ExitCode != 0 {
 			return system.FormatCommandError("apt-get update before fail2ban install failed", res, err)
 		}
-		if res, err := fail2banRunAptFn(ctx, "install", "-y", "fail2ban"); err != nil || res == nil || res.ExitCode != 0 {
+		args := append([]string{"install", "-y"}, missingPackages...)
+		if res, err := fail2banRunAptFn(ctx, args...); err != nil || res == nil || res.ExitCode != 0 {
 			return system.FormatCommandError("fail2ban installation failed", res, err)
 		}
-		log.Success("fail2ban installed")
+		log.Success("Fail2ban packages installed")
 	} else {
 		log.Info("fail2ban already installed, skipping package installation")
 	}
@@ -157,7 +169,7 @@ func (m *Fail2banModule) Run(ctx context.Context, sys *system.Context, cfg *type
 	}
 	// enable --now starts an inactive unit and leaves an active unit running.
 	// A running service needs a restart to pick up a changed jail.
-	if active && (!jailConfigured || enabled) {
+	if active && (!jailConfigured || enabled || len(missingPackages) > 0) {
 		log.Info("Restarting fail2ban service...")
 		if res, err := system.Run("systemctl", "restart", "fail2ban"); err != nil || res == nil || res.ExitCode != 0 {
 			primaryErr := system.FormatCommandError("failed to restart fail2ban service", res, err)
@@ -402,9 +414,20 @@ func fail2banBackend(cfg *types.Config) string {
 	return "systemd"
 }
 
+func fail2banMissingPackages(cfg *types.Config) []string {
+	var missing []string
+	if !system.DpkgInstalled("fail2ban") {
+		missing = append(missing, "fail2ban")
+	}
+	if fail2banBackend(cfg) == "systemd" && !system.DpkgInstalled("python3-systemd") {
+		missing = append(missing, "python3-systemd")
+	}
+	return missing
+}
+
 func fail2banIgnoreIP(cfg *types.Config) string {
 	if cfg != nil && strings.TrimSpace(cfg.Fail2banIgnoreIP) != "" {
-		return strings.TrimSpace(cfg.Fail2banIgnoreIP)
+		return strings.Join(strings.Fields(cfg.Fail2banIgnoreIP), " ")
 	}
 	return "127.0.0.1/8 ::1"
 }
