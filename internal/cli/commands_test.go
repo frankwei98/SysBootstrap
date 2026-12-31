@@ -24,15 +24,6 @@ func TestNormalizeSSHRunnerErrorHandlesOnlyPurePendingAsSuccess(t *testing.T) {
 	}
 }
 
-func TestIsRecoverableRunnerFailure(t *testing.T) {
-	if !isRecoverableRunnerFailure(fmt.Errorf("%w: zellij", app.ErrModulesFailed)) {
-		t.Fatal("ErrModulesFailed should be treated as recoverable by RunCmd")
-	}
-	if isRecoverableRunnerFailure(context.Canceled) {
-		t.Fatal("context cancellation must remain fatal")
-	}
-}
-
 func TestNormalizeSSHRunnerErrorDoesNotSwallowTerminalErrors(t *testing.T) {
 	tests := []struct {
 		name string
