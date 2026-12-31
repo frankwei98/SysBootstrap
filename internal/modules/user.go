@@ -502,7 +502,7 @@ func evaluateUserDesiredState(cfg *types.Config, state userState) userDesiredSta
 			} else {
 				desired.NeedsSSHKey = !authorizedKeysContainAll(state.HomeDir, cfg.UserGitHubKeys)
 			}
-		} else if cfg.UserPublicKey != "" && !authorizedKeyContains(state.HomeDir, cfg.UserPublicKey) {
+		} else if cfg.UserPublicKey != "" && !authorizedKeysContainAll(state.HomeDir, cfg.UserPublicKey) {
 			desired.NeedsSSHKey = true
 		}
 	}
@@ -640,31 +640,6 @@ func authorizedKeysExists(home string) bool {
 	}
 	_, err := os.Stat(filepath.Join(home, ".ssh", "authorized_keys"))
 	return err == nil
-}
-
-func authorizedKeyContains(home, publicKey string) bool {
-	if strings.TrimSpace(home) == "" || strings.TrimSpace(publicKey) == "" {
-		return false
-	}
-	path := filepath.Join(home, ".ssh", "authorized_keys")
-	if err := rejectAuthorizedKeysFullPath(home, ".ssh/authorized_keys"); err != nil {
-		return false
-	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return false
-	}
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return false
-	}
-	want := strings.TrimSpace(publicKey)
-	for _, line := range strings.Split(string(content), "\n") {
-		if strings.TrimSpace(line) == want {
-			return true
-		}
-	}
-	return false
 }
 
 func authorizedKeysContainAll(home, publicKeys string) bool {
