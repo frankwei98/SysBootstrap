@@ -24,8 +24,8 @@ type Module interface {
 // CheckResult describes the current state of a module's prerequisites.
 type CheckResult struct {
 	Satisfied bool
-	// RunWhenSatisfied requests execution of the module's planned recurring
-	// work even when its requested configuration is already satisfied.
+	// RunWhenSatisfied requests recurring work when the module is explicitly
+	// selected and its configuration is already satisfied.
 	RunWhenSatisfied bool
 	Message          string
 	Warnings         []string

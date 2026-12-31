@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/frankwei98/sys-bootstrap/internal/i18n"
@@ -117,7 +118,8 @@ func GeneratePlan(ctx context.Context, sys *system.Context, cfg *types.Config, r
 			return nil, err
 		}
 		mp.CheckMessage = strings.TrimSpace(check.Message)
-		if check.Satisfied && !check.RunWhenSatisfied {
+		skip := shouldSkipModule(check, ids, id)
+		if skip {
 			mp.Status = "satisfied"
 			mp.Warning = joinCheckWarnings("", check.Warnings)
 		} else {
@@ -136,15 +138,17 @@ func GeneratePlan(ctx context.Context, sys *system.Context, cfg *types.Config, r
 			mp.Status = "error"
 			mp.Warning = err.Error()
 		} else {
-			mp.Steps = append([]types.Step(nil), steps...)
+			if contractErr := moduleStateContractError(m.Name(), check, steps); contractErr != nil {
+				mp.Status = "error"
+				mp.Warning = contractErr.Error()
+			}
+			if !skip || mp.Status == "error" {
+				mp.Steps = append([]types.Step(nil), steps...)
+			}
 			for i := range mp.Steps {
 				if mp.Steps[i].Status == "" {
 					mp.Steps[i].Status = "pending"
 				}
-			}
-			if contractErr := moduleStateContractError(m.Name(), check, steps); contractErr != nil {
-				mp.Status = "error"
-				mp.Warning = contractErr.Error()
 			}
 		}
 
@@ -200,6 +204,11 @@ func cloneConfig(cfg *types.Config) *types.Config {
 	}
 	copy := *cfg
 	return &copy
+}
+
+// An already satisfied dependency only needs recurring work when explicitly selected.
+func shouldSkipModule(check modules.CheckResult, selectedIDs []string, id string) bool {
+	return check.Satisfied && (!check.RunWhenSatisfied || !slices.Contains(selectedIDs, id))
 }
 
 func moduleStateContractError(moduleName string, check modules.CheckResult, steps []types.Step) error {
