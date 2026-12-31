@@ -1,6 +1,7 @@
 package modules
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -217,42 +218,125 @@ func readSSHConfigFileSnapshot(path string) (sshConfigFileSnapshot, error) {
 	}, nil
 }
 
-// sshdPreCheck verifies that the host's sshd_config is compatible with the
-// managed drop-in approach. It must fail before any mutation if not.
-func sshdPreCheck(ctx context.Context, sys *system.Context, log *logging.Logger) error {
-	// Read main config
-	data, err := os.ReadFile(sshConfigPath)
+// sshdPreCheck examines the global directives processed before the managed
+// drop-in. OpenSSH uses the first value it encounters for these settings.
+func sshdPreCheck(cfg *types.Config) error {
+	managed, err := filepath.Abs(managedSSHDropIn)
 	if err != nil {
-		return fmt.Errorf("cannot read %s: %w", sshConfigPath, err)
+		return err
 	}
-	includeSeen := false
-	inMatch := false
-	for lineNumber, line := range strings.Split(string(data), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		fields := strings.Fields(trimmed)
-		keyword := strings.ToLower(fields[0])
-		if keyword == "match" {
-			inMatch = len(fields) < 2 || !strings.EqualFold(strings.Join(fields[1:], " "), "all")
-			continue
-		}
-		if keyword == "include" && strings.Contains(strings.ToLower(trimmed), "sshd_config.d") {
-			if inMatch {
-				return fmt.Errorf("sshd_config.d Include at line %d is inside a Match block", lineNumber+1)
-			}
-			includeSeen = true
-			continue
-		}
-		if !includeSeen && !inMatch && (keyword == "permitrootlogin" || keyword == "passwordauthentication" || keyword == "pubkeyauthentication") {
-			return fmt.Errorf("%s appears before the managed drop-in Include at line %d", fields[0], lineNumber+1)
-		}
+	config, err := filepath.Abs(sshConfigPath)
+	if err != nil {
+		return err
 	}
-	if !includeSeen {
-		return fmt.Errorf("%s does not have an active global Include for sshd_config.d", sshConfigPath)
+	wanted := make(map[string]bool)
+	if cfg.SSHDisableRoot {
+		wanted["permitrootlogin"] = true
+	}
+	if cfg.SSHDisablePass {
+		wanted["passwordauthentication"] = true
+		wanted["kbdinteractiveauthentication"] = true
+	}
+	scan := sshManagedConfigPrefix{
+		managed: managed,
+		base:    filepath.Dir(config),
+		wanted:  wanted,
+		stack:   make(map[string]bool),
+	}
+	included, err := scan.visit(config)
+	if err != nil {
+		return err
+	}
+	if !included {
+		return fmt.Errorf("%s does not have an active global Include for %s", sshConfigPath, managedSSHDropIn)
 	}
 	return nil
+}
+
+type sshManagedConfigPrefix struct {
+	managed string
+	base    string
+	wanted  map[string]bool
+	stack   map[string]bool
+}
+
+func (s *sshManagedConfigPrefix) visit(path string) (bool, error) {
+	if path == s.managed {
+		return true, nil
+	}
+	if s.stack[path] || len(s.stack) > 16 {
+		return false, fmt.Errorf("recursive SSH Include involving %s", path)
+	}
+	file, _, err := system.OpenExistingFileNoFollow(path)
+	if err != nil {
+		return false, fmt.Errorf("read SSH configuration %s: %w", path, err)
+	}
+	defer file.Close()
+	s.stack[path] = true
+	defer delete(s.stack, path)
+
+	scanner := bufio.NewScanner(file)
+	inMatch := false
+	for line := 1; scanner.Scan(); line++ {
+		fields, err := splitSSHConfigFields(scanner.Text())
+		if err != nil {
+			return false, fmt.Errorf("parse %s:%d: %w", path, line, err)
+		}
+		if len(fields) == 0 {
+			continue
+		}
+		keyword := strings.ToLower(fields[0])
+		if keyword == "match" {
+			inMatch = true
+			continue
+		}
+		if inMatch {
+			continue
+		}
+		if keyword == "include" {
+			for _, pattern := range fields[1:] {
+				included, err := s.include(pattern)
+				if included || err != nil {
+					return included, err
+				}
+			}
+			continue
+		}
+		if keyword == "challengeresponseauthentication" || keyword == "skeyauthentication" {
+			keyword = "kbdinteractiveauthentication"
+		}
+		if s.wanted[keyword] {
+			if len(fields) != 2 || !strings.EqualFold(fields[1], "no") {
+				return false, fmt.Errorf("%s in %s:%d overrides the requested setting before the managed drop-in", fields[0], path, line)
+			}
+			delete(s.wanted, keyword)
+		}
+	}
+	return false, scanner.Err()
+}
+
+func (s *sshManagedConfigPrefix) include(pattern string) (bool, error) {
+	if !filepath.IsAbs(pattern) {
+		pattern = filepath.Join(s.base, pattern)
+	}
+	pattern = filepath.Clean(pattern)
+	matches, err := openSSHGlob(pattern)
+	if err != nil {
+		return false, fmt.Errorf("expand SSH Include %q: %w", pattern, err)
+	}
+	// A first run has no managed file yet. Insert its future path in the same
+	// lexical order sshd will use after the file is written.
+	if matchesManaged, _ := filepath.Match(pattern, s.managed); matchesManaged {
+		matches = append(matches, s.managed)
+		sort.Strings(matches)
+	}
+	for _, path := range matches {
+		included, err := s.visit(path)
+		if included || err != nil {
+			return included, err
+		}
+	}
+	return false, nil
 }
 
 // getEffectiveServiceState returns whether the service is currently active.

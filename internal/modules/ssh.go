@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -62,19 +63,33 @@ func (m *SSHModule) RequiresRoot() bool     { return true }
 func (m *SSHModule) Dependencies() []string { return nil }
 
 func (m *SSHModule) Check(ctx context.Context, sys *system.Context, cfg *types.Config) CheckResult {
+	result := CheckResult{}
+	if cfg != nil && sys.HasUFW && sys.UFWActive && !cfg.SSHAllowUFW {
+		port := cfg.SSHPort
+		if port == 0 {
+			port = DefaultSSHPort
+		}
+		if !sshUFWAllowsPortFn(port) {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("SSH port %d may need a manual UFW rule", port))
+		}
+	}
 	if !sys.HasSSHD {
-		return CheckResult{Satisfied: false, Message: "openssh-server not installed"}
+		result.Message = "openssh-server not installed"
+		return result
 	}
 	if _, err := os.Stat(sshConfigPath); err != nil {
-		return CheckResult{Satisfied: false, Message: "sshd_config not found"}
+		result.Message = "sshd_config not found"
+		return result
 	}
 
 	state, err := readSSHConfigState(ctx, sys, nil)
 	if err != nil {
-		return CheckResult{Satisfied: false, Message: fmt.Sprintf("failed to parse sshd_config: %v", err)}
+		result.Message = fmt.Sprintf("failed to parse sshd_config: %v", err)
+		return result
 	}
 	if !state.effectiveKnown {
-		return CheckResult{Satisfied: false, Message: "effective sshd configuration unavailable: " + state.effectiveError}
+		result.Message = "effective sshd configuration unavailable: " + state.effectiveError
+		return result
 	}
 
 	serviceReady := sshServiceReadyFn()
@@ -92,10 +107,8 @@ func (m *SSHModule) Check(ctx context.Context, sys *system.Context, cfg *types.C
 		parts = append(parts, "KbdInteractiveAuthentication "+state.kbdInteractiveAuthentication)
 	}
 
-	result := CheckResult{
-		Satisfied: len(state.ports) == 1 && serviceReady,
-		Message:   strings.Join(parts, ". "),
-	}
+	result.Satisfied = len(state.ports) == 1 && serviceReady
+	result.Message = strings.Join(parts, ". ")
 	if cfg == nil {
 		return result
 	}
@@ -120,11 +133,6 @@ func (m *SSHModule) Plan(ctx context.Context, sys *system.Context, cfg *types.Co
 	if port < 1 || port > 65535 {
 		return nil, fmt.Errorf("SSH port %d must be between 1 and 65535", port)
 	}
-	if cfg.SSHAddKey {
-		if err := preflightAuthorizedKeysForUser(system.TargetUsername(sys)); err != nil {
-			return nil, err
-		}
-	}
 	if err := rejectUnverifiableSSHAuthPolicy(cfg); err != nil {
 		return nil, err
 	}
@@ -139,10 +147,10 @@ func (m *SSHModule) Plan(ctx context.Context, sys *system.Context, cfg *types.Co
 
 	var steps []types.Step
 	if !sshCommandExistsFn("ss") {
-		steps = append(steps, types.Step{Module: "ssh", Title: "Install SSH listener inspection", Detail: "apt-get install iproute2"})
+		steps = append(steps, types.Step{Module: "ssh", Title: "Install SSH listener inspection", Detail: "apt-get install iproute2", RequiresAPT: true})
 	}
-	if !sys.HasSSHD || !sys.HasSSHDService || os.IsNotExist(err) {
-		steps = append(steps, types.Step{Module: "ssh", Title: "Install OpenSSH server", Detail: "apt-get install openssh-server"})
+	if !sys.HasSSHD || os.IsNotExist(err) {
+		steps = append(steps, types.Step{Module: "ssh", Title: "Install OpenSSH server", Detail: "apt-get install openssh-server", RequiresAPT: true})
 	}
 
 	needsReload := false
@@ -166,20 +174,19 @@ func (m *SSHModule) Plan(ctx context.Context, sys *system.Context, cfg *types.Co
 	if cfg.SSHAddKey && cfg.SSHPublicKey != "" && !sshAuthorizedKeyPresent(sys, cfg.SSHPublicKey) {
 		steps = append(steps, types.Step{Module: "ssh", Title: "Add SSH public key", Detail: "Write to authorized_keys"})
 	}
-	if sys.HasUFW && sys.UFWActive {
-		if cfg.SSHAllowUFW {
-			if !sshUFWAllowsPortFn(port) {
-				steps = append(steps, types.Step{Module: "ssh", Title: "Allow SSH port in UFW", Detail: fmt.Sprintf("ufw allow %d/tcp", port)})
-			}
-		} else {
-			steps = append(steps, types.Step{Module: "ssh", Title: "UFW firewall warning", Detail: fmt.Sprintf("Port %d may need manual UFW rule", port), Risk: "manual-step"})
-		}
+	if sys.HasUFW && sys.UFWActive && cfg.SSHAllowUFW && !sshUFWAllowsPortFn(port) {
+		steps = append(steps, types.Step{Module: "ssh", Title: "Allow SSH port in UFW", Detail: fmt.Sprintf("ufw allow %d/tcp", port)})
 	}
 	if needsReload {
 		steps = append(steps, types.Step{Module: "ssh", Title: "Validate sshd config", Detail: "Run sshd -t after changes"})
 	}
 	if needsReload || !serviceReady {
 		steps = append(steps, types.Step{Module: "ssh", Title: "Restart sshd", Detail: "Restart SSH service"})
+	}
+	if len(steps) > 0 || cfg.SSHAddKey {
+		if err := preflightSSHAccessPath(sys, cfg, true); err != nil {
+			return nil, err
+		}
 	}
 	return steps, nil
 }
@@ -192,20 +199,8 @@ func (m *SSHModule) Run(ctx context.Context, sys *system.Context, cfg *types.Con
 	if port < 1 || port > 65535 {
 		return fmt.Errorf("SSH port %d must be between 1 and 65535", port)
 	}
-	if cfg.SSHAddKey {
-		if err := preflightAuthorizedKeysForUser(system.TargetUsername(sys)); err != nil {
-			return err
-		}
-	}
-
-	// Guard: requesting to disable both root login and password auth without
-	// a requested replacement key is unsafe. Fail before any mutation.
-	if cfg.SSHDisableRoot && cfg.SSHDisablePass {
-		hasKey := (cfg.SSHAddKey && cfg.SSHPublicKey != "") ||
-			(cfg.UserAddKey && (cfg.UserPublicKey != "" || cfg.UserGitHubUser != "" || cfg.UserKeySource == "github"))
-		if !hasKey {
-			return fmt.Errorf("cannot disable both root login and password authentication without providing an SSH public key — no replacement access path")
-		}
+	if err := preflightSSHAccessPath(sys, cfg, false); err != nil {
+		return err
 	}
 	// Reject an existing unsupported policy before package installation or
 	// any other mutation. A second check after installation covers fresh hosts.
@@ -228,7 +223,7 @@ func (m *SSHModule) Run(ctx context.Context, sys *system.Context, cfg *types.Con
 
 	// Pre-check: verify the host's sshd_config is compatible with the
 	// managed drop-in approach before any mutation.
-	if err := sshdPreCheck(ctx, sys, log); err != nil {
+	if err := sshdPreCheck(cfg); err != nil {
 		return fmt.Errorf("SSH pre-check failed: %w", err)
 	}
 
@@ -247,9 +242,6 @@ func (m *SSHModule) Run(ctx context.Context, sys *system.Context, cfg *types.Con
 	// firewall mutation. Otherwise a key-write failure can strand a prepared
 	// port without the access path the operator was told to test.
 	if cfg.SSHAddKey {
-		if strings.TrimSpace(cfg.SSHPublicKey) == "" {
-			return fmt.Errorf("SSH key installation was requested but no public key was provided")
-		}
 		if err := captureAuthorizedKeysSnapshot(journal, sys); err != nil {
 			return fmt.Errorf("cannot capture authorized_keys state: %w", err)
 		}
@@ -549,35 +541,15 @@ func sshUFWAllowsPort(port int) bool {
 	if !system.CommandExists("ufw") {
 		return false
 	}
-	res, err := system.Run("ufw", "status")
-	if err != nil || res.ExitCode != 0 {
+	res, err := system.Run("ufw", "status", "verbose")
+	if err != nil || res == nil || res.ExitCode != 0 {
 		return false
 	}
-	needle := fmt.Sprintf("%d/tcp", port)
-	for _, line := range strings.Split(res.Stdout, "\n") {
-		if strings.Contains(line, needle) && strings.Contains(line, "ALLOW") {
-			return true
-		}
-	}
-	return false
+	return ufwStatusAllowsPort(res.Stdout, port)
 }
 
 func sshAuthorizedKeyPresent(sys *system.Context, key string) bool {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		return false
-	}
-	authorizedKeys := filepath.Join(system.TargetHomeDir(sys), ".ssh", "authorized_keys")
-	content, err := os.ReadFile(authorizedKeys)
-	if err != nil {
-		return false
-	}
-	for _, line := range strings.Split(string(content), "\n") {
-		if strings.TrimSpace(line) == key {
-			return true
-		}
-	}
-	return false
+	return authorizedKeysContainAll(system.TargetHomeDir(sys), key)
 }
 
 func syncExistingFail2banSSHDPort(ctx context.Context, port int, log *logging.Logger) error {
@@ -585,42 +557,40 @@ func syncExistingFail2banSSHDPort(ctx context.Context, port int, log *logging.Lo
 		return nil
 	}
 
-	content, err := os.ReadFile(fail2banManagedJailPath)
+	snapshot, err := readSSHConfigFileSnapshot(fail2banManagedJailPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
-		return fmt.Errorf("failed to read %s: %w", fail2banManagedJailPath, err)
-	}
-	if err := system.RejectSymlinkPath(fail2banManagedJailPath); err != nil {
-		return fmt.Errorf("refusing to update fail2ban jail: %w", err)
-	}
-	info, err := os.Lstat(fail2banManagedJailPath)
-	if err != nil || !info.Mode().IsRegular() {
-		if err == nil {
-			err = fmt.Errorf("not a regular file")
-		}
-		return fmt.Errorf("refusing to update %s: %w", fail2banManagedJailPath, err)
+		return fmt.Errorf("read existing fail2ban jail safely: %w", err)
 	}
 
-	updated, changed := rewriteFail2banSSHDPort(string(content), port)
+	updated, changed := rewriteFail2banSSHDPort(string(snapshot.data), port)
 	if !changed {
 		return nil
 	}
 	serviceWasActive := fail2banServiceActive()
 
 	log.Infof("Syncing fail2ban sshd jail to port %d...", port)
-	if err := system.WriteFileAtomically(fail2banManagedJailPath, []byte(updated), info.Mode()); err != nil {
+	writeJail := func(content []byte) error {
+		return system.WriteFileAtomicallyWithOwnerAndXattrs(snapshot.path, content, snapshot.mode, snapshot.uid, snapshot.gid, snapshot.xattr)
+	}
+	if err := writeJail([]byte(updated)); err != nil {
 		return fmt.Errorf("failed to update %s: %w", fail2banManagedJailPath, err)
 	}
 	restore := func(cause error) error {
-		if restoreErr := system.WriteFileAtomically(fail2banManagedJailPath, content, info.Mode()); restoreErr != nil {
+		if restoreErr := writeJail(snapshot.data); restoreErr != nil {
 			return fmt.Errorf("%w; failed to restore previous fail2ban jail: %v", cause, restoreErr)
 		}
 		if serviceWasActive {
-			if res, restartErr := system.Run("systemctl", "restart", "fail2ban"); restartErr != nil || res == nil || res.ExitCode != 0 {
+			restoreCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if res, restartErr := system.RunWithContext(restoreCtx, "systemctl", "restart", "fail2ban"); restartErr != nil || res == nil || res.ExitCode != 0 {
 				restartFailure := system.FormatCommandError("failed to restart fail2ban with restored configuration", res, restartErr)
 				return fmt.Errorf("%w; %v", cause, restartFailure)
+			}
+			if err := waitForFail2banSSHDJail(restoreCtx); err != nil {
+				return fmt.Errorf("%w; restored fail2ban sshd jail did not become ready: %v", cause, err)
 			}
 		}
 		return cause
@@ -629,10 +599,10 @@ func syncExistingFail2banSSHDPort(ctx context.Context, port int, log *logging.Lo
 		return restore(err)
 	}
 	if serviceWasActive {
-		if res, err := system.Run("systemctl", "restart", "fail2ban"); err != nil || res.ExitCode != 0 {
+		if res, err := system.RunWithContext(ctx, "systemctl", "restart", "fail2ban"); err != nil || res == nil || res.ExitCode != 0 {
 			return restore(system.FormatCommandError("failed to restart fail2ban after SSH port change", res, err))
 		}
-		if err := validateFail2banConfig("fail2ban configuration validation failed after restart"); err != nil {
+		if err := waitForFail2banSSHDJail(ctx); err != nil {
 			return restore(err)
 		}
 	}
@@ -663,7 +633,8 @@ func rewriteFail2banSSHDPort(content string, port int) (string, bool) {
 			portSet = false
 		}
 
-		if inSSHD && strings.HasPrefix(trimmed, "port") && strings.Contains(trimmed, "=") && !strings.HasPrefix(trimmed, "#") {
+		key, _, isSetting := strings.Cut(trimmed, "=")
+		if inSSHD && isSetting && strings.EqualFold(strings.TrimSpace(key), "port") {
 			expected := fmt.Sprintf("port = %d", port)
 			if trimmed != expected {
 				updated = append(updated, expected)
@@ -747,7 +718,7 @@ func (m *SSHModule) computeAccessPaths(ctx context.Context, sys *system.Context,
 		if cfg.SSHAddKey {
 			preferredKey = cfg.SSHPublicKey
 		}
-		if candidate, err := verifiedAccessPath(ctx, username, port, preferredKey); err == nil {
+		if candidate, err := verifiedAccessPath(ctx, username, port, preferredKey); err == nil && !(cfg.SSHDisableRoot && candidate.UID == 0) {
 			candidates = append(candidates, candidate)
 			seen[username] = true
 		}
@@ -761,12 +732,58 @@ func (m *SSHModule) computeAccessPaths(ctx context.Context, sys *system.Context,
 				preferredKey = cfg.UserGitHubKeys
 			}
 		}
-		if candidate, err := verifiedAccessPath(ctx, cfg.NewUsername, port, preferredKey); err == nil {
+		if candidate, err := verifiedAccessPath(ctx, cfg.NewUsername, port, preferredKey); err == nil && !(cfg.SSHDisableRoot && candidate.UID == 0) {
 			candidates = append(candidates, candidate)
 		}
 	}
 
 	return candidates
+}
+
+// preflightSSHAccessPath checks key availability before prepare. The
+// post-prepare checkpoint still requires a fresh login on the replacement port.
+func preflightSSHAccessPath(sys *system.Context, cfg *types.Config, planning bool) error {
+	requireNonRootKey := cfg.SSHDisableRoot && cfg.SSHDisablePass
+	target := system.TargetUser(sys)
+	if cfg.SSHAddKey {
+		pastedKeys := strings.TrimSpace(cfg.SSHPublicKey)
+		if pastedKeys == "" {
+			if requireNonRootKey {
+				return fmt.Errorf("no replacement access path: SSH key installation was requested without a public key")
+			}
+			return fmt.Errorf("SSH key installation was requested without a public key")
+		}
+		// Full validation occurs before writing keys, after openssh-server
+		// and its ssh-keygen dependency are available on a fresh system.
+		for _, line := range strings.Split(pastedKeys, "\n") {
+			if strings.TrimSpace(line) != "" && !ValidatePublicKey(line) {
+				return fmt.Errorf("invalid SSH public key format")
+			}
+		}
+		if target != nil && target.Username != "root" && target.Uid != "0" {
+			return nil
+		}
+	}
+	if !requireNonRootKey {
+		return nil
+	}
+	if planning && cfg.NewUsername != "" && cfg.NewUsername != "root" && cfg.UserAddKey &&
+		(strings.TrimSpace(cfg.UserPublicKey) != "" || strings.TrimSpace(cfg.UserGitHubKeys) != "" || strings.TrimSpace(cfg.UserGitHubUser) != "") {
+		return nil
+	}
+	for _, username := range []string{system.TargetUsername(sys), cfg.NewUsername} {
+		if username == "" || username == "root" {
+			continue
+		}
+		u, err := lookupUser(username)
+		if err != nil || u == nil || u.Uid == "0" {
+			continue
+		}
+		if _, err := readSSHAccessKey(u, ""); err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("cannot disable both root login and password authentication: no replacement access path with a non-root SSH public key")
 }
 
 func verifiedAccessPath(ctx context.Context, username string, port int, preferredKey string) (types.AccessPath, error) {
@@ -782,27 +799,11 @@ func verifiedAccessPath(ctx context.Context, username string, port int, preferre
 	if err != nil {
 		return types.AccessPath{}, fmt.Errorf("invalid GID for %s: %w", username, err)
 	}
-	if err := rejectAuthorizedKeysFullPath(u.HomeDir, ".ssh/authorized_keys"); err != nil {
-		return types.AccessPath{}, err
-	}
-	keyFile := filepath.Join(u.HomeDir, ".ssh", "authorized_keys")
-	info, err := os.Lstat(keyFile)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o022 != 0 {
-		return types.AccessPath{}, fmt.Errorf("authorized_keys for %s is missing or has unsafe type/mode", username)
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || int(stat.Uid) != uid {
-		return types.AccessPath{}, fmt.Errorf("authorized_keys for %s is not owned by UID %d", username, uid)
-	}
-	data, err := os.ReadFile(keyFile)
+	selectedKey, err := readSSHAccessKey(u, preferredKey)
 	if err != nil {
 		return types.AccessPath{}, err
 	}
-	selectedKey, err := selectAuthorizedKey(data, preferredKey)
-	if err != nil {
-		return types.AccessPath{}, err
-	}
-	if err := verifyPubkeyAuthentication(ctx, username); err != nil {
+	if err := verifyPubkeyAuthentication(ctx, username, port); err != nil {
 		return types.AccessPath{}, err
 	}
 	if err := verifyEffectivePorts(ctx, []int{port}); err != nil {
@@ -815,19 +816,39 @@ func verifiedAccessPath(ctx context.Context, username string, port int, preferre
 	return types.AccessPath{Username: username, UID: uid, GID: gid, HomeDir: u.HomeDir, KeyFingerprint: fingerprint, PreparedPort: port}, nil
 }
 
-func verifyPubkeyAuthentication(ctx context.Context, username string) error {
-	opCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	res, err := system.RunWithContext(opCtx, "sshd", "-T", "-C", "user="+username+",host=localhost,addr=127.0.0.1")
-	if err != nil || res == nil || res.ExitCode != 0 {
-		return fmt.Errorf("cannot verify effective SSH policy for %s: %v (%s)", username, err, resultStderr(res))
+func readSSHAccessKey(account *user.User, preferredKey string) (string, error) {
+	if !filepath.IsAbs(account.HomeDir) {
+		return "", fmt.Errorf("cannot determine absolute home directory for %s", account.Username)
 	}
-	for _, line := range strings.Split(res.Stdout, "\n") {
-		if strings.EqualFold(strings.TrimSpace(line), "pubkeyauthentication yes") {
-			return nil
-		}
+	keyFile := filepath.Join(account.HomeDir, ".ssh", "authorized_keys")
+	f, info, err := system.OpenExistingFileNoFollow(keyFile)
+	if err != nil {
+		return "", err
 	}
-	return fmt.Errorf("effective SSH policy does not enable public-key authentication for %s", username)
+	defer f.Close()
+	if info.Mode().Perm()&0o022 != 0 {
+		return "", fmt.Errorf("authorized_keys for %s is writable by group or other users", account.Username)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || strconv.FormatUint(uint64(stat.Uid), 10) != account.Uid {
+		return "", fmt.Errorf("authorized_keys for %s is not owned by UID %s", account.Username, account.Uid)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return "", err
+	}
+	return selectAuthorizedKey(data, preferredKey)
+}
+
+func verifyPubkeyAuthentication(ctx context.Context, username string, port int) error {
+	settings, err := effectiveSSHSettingsForPort(ctx, username, port)
+	if err != nil {
+		return err
+	}
+	if settings["pubkeyauthentication"] == "yes" {
+		return nil
+	}
+	return fmt.Errorf("effective SSH policy does not enable public-key authentication for %s on port %d", username, port)
 }
 
 func canonicalKeyFingerprint(ctx context.Context, key string) (string, error) {

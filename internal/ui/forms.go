@@ -167,12 +167,6 @@ func SSHConfigForm(cfg *types.Config, sys *system.Context) error {
 		}
 		cfg.SSHPublicKey = strings.TrimSpace(key)
 	}
-	hasSSHKey := cfg.SSHAddKey && strings.TrimSpace(cfg.SSHPublicKey) != ""
-	hasUserKey := cfg.UserAddKey && (strings.TrimSpace(cfg.UserPublicKey) != "" || strings.TrimSpace(cfg.UserGitHubUser) != "")
-	if cfg.SSHDisableRoot && cfg.SSHDisablePass && !hasSSHKey && !hasUserKey {
-		return fmt.Errorf("cannot disable both root login and password authentication without a replacement SSH public key")
-	}
-
 	return nil
 }
 
