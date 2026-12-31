@@ -1169,14 +1169,42 @@ func TestScanUninstallItems_NothingInstalled(t *testing.T) {
 
 // --- ExecuteUninstall tests ---
 
+func TestUninstallRejectsSharedEnvironmentDirectories(t *testing.T) {
+	for _, env := range []string{"PNPM_HOME", "NVM_DIR", "BUN_INSTALL"} {
+		t.Run(env, func(t *testing.T) {
+			home := t.TempDir()
+			shared := filepath.Join(home, ".local")
+			if err := os.Mkdir(shared, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			keep := filepath.Join(shared, "unrelated")
+			if err := os.WriteFile(keep, []byte("keep"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv(env, shared)
+			t.Setenv("PATH", "/usr/bin:/bin")
+			plan := BuildUninstallPlan(ScanUninstallItems(home), home)
+			for _, dryRun := range []bool{true, false} {
+				err := ExecuteUninstall(context.Background(), plan, home, dryRun, createTestLogger(t))
+				if err == nil || !strings.Contains(err.Error(), "unsafe uninstall path "+shared) {
+					t.Fatalf("dryRun=%v: expected rejection of shared directory, got %v", dryRun, err)
+				}
+			}
+			if data, err := os.ReadFile(keep); err != nil || string(data) != "keep" {
+				t.Fatalf("unrelated data modified: %q, %v", data, err)
+			}
+		})
+	}
+}
+
 func TestExecuteUninstall_RemovesDirs(t *testing.T) {
 	home := t.TempDir()
-	targetDir := filepath.Join(home, ".test-remove")
+	targetDir := filepath.Join(home, ".nvm")
 	os.MkdirAll(targetDir, 0o755)
 	os.WriteFile(filepath.Join(targetDir, "file.txt"), []byte("data"), 0o644)
 
 	plan := UninstallPlan{
-		Items:        []UninstallItem{{ID: "test", Dirs: []string{targetDir}}},
+		Items:        []UninstallItem{{ID: "nvm", Dirs: []string{targetDir}}},
 		DirsToDelete: []string{targetDir},
 	}
 
@@ -1193,11 +1221,11 @@ func TestExecuteUninstall_RemovesDirs(t *testing.T) {
 
 func TestExecuteUninstall_DryRunDoesNotRemove(t *testing.T) {
 	home := t.TempDir()
-	targetDir := filepath.Join(home, ".test-dryrun")
+	targetDir := filepath.Join(home, ".bun")
 	os.MkdirAll(targetDir, 0o755)
 
 	plan := UninstallPlan{
-		Items:        []UninstallItem{{ID: "test", Dirs: []string{targetDir}}},
+		Items:        []UninstallItem{{ID: "bun", Dirs: []string{targetDir}}},
 		DirsToDelete: []string{targetDir},
 	}
 
