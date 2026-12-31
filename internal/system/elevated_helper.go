@@ -24,28 +24,9 @@ func RunSelfAsUser(ctx context.Context, account *user.User, modeName, modeValue 
 	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
 		return nil, fmt.Errorf("running an internal helper as another user requires Linux root privileges")
 	}
-	if account == nil || !filepath.IsAbs(account.HomeDir) {
-		return nil, fmt.Errorf("helper target must have an absolute home directory")
-	}
-	uid, err := strconv.ParseUint(account.Uid, 10, 32)
-	if err != nil || uid == 0 || uid == uint64(^uint32(0)) {
-		return nil, fmt.Errorf("invalid non-root helper UID %q", account.Uid)
-	}
-	gid, err := strconv.ParseUint(account.Gid, 10, 32)
-	if err != nil || gid == uint64(^uint32(0)) {
-		return nil, fmt.Errorf("invalid helper GID %q", account.Gid)
-	}
-	groupIDs, err := account.GroupIds()
+	uid, gid, groups, err := parseHelperAccount(account)
 	if err != nil {
-		return nil, fmt.Errorf("lookup supplementary groups for %s: %w", account.Username, err)
-	}
-	groups := make([]uint32, 0, len(groupIDs))
-	for _, group := range groupIDs {
-		id, err := strconv.ParseUint(group, 10, 32)
-		if err != nil || id == uint64(^uint32(0)) {
-			return nil, fmt.Errorf("invalid helper supplementary GID %q", group)
-		}
-		groups = append(groups, uint32(id))
+		return nil, err
 	}
 
 	dir, err := os.MkdirTemp("/tmp", "sys-bootstrap-helper-")
@@ -65,7 +46,7 @@ func RunSelfAsUser(ctx context.Context, account *user.User, modeName, modeValue 
 		modeName + "=" + modeValue,
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{
-		Uid: uint32(uid), Gid: uint32(gid), Groups: groups,
+		Uid: uid, Gid: gid, Groups: groups,
 	}}
 	cmd.Stdin = bytes.NewReader(input)
 	var stdout, stderr bytes.Buffer
@@ -74,9 +55,40 @@ func RunSelfAsUser(ctx context.Context, account *user.User, modeName, modeValue 
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		}
-		return nil, FormatCommandError("run internal helper", &Result{Stderr: stderr.String()}, err)
+		res := &Result{Stderr: stderr.String()}
+		if derived := ResultFromError(err); derived != nil {
+			res.ExitCode = derived.ExitCode
+		}
+		return nil, FormatCommandError("run internal helper", res, err)
 	}
 	return stdout.Bytes(), nil
+}
+
+func parseHelperAccount(account *user.User) (uid, gid uint32, groups []uint32, err error) {
+	if account == nil || !filepath.IsAbs(account.HomeDir) {
+		return 0, 0, nil, fmt.Errorf("helper target must have an absolute home directory")
+	}
+	parsedUID, err := strconv.ParseUint(account.Uid, 10, 32)
+	if err != nil || parsedUID == 0 || parsedUID == uint64(^uint32(0)) {
+		return 0, 0, nil, fmt.Errorf("invalid non-root helper UID %q", account.Uid)
+	}
+	parsedGID, err := strconv.ParseUint(account.Gid, 10, 32)
+	if err != nil || parsedGID == uint64(^uint32(0)) {
+		return 0, 0, nil, fmt.Errorf("invalid helper GID %q", account.Gid)
+	}
+	groupIDs, err := account.GroupIds()
+	if err != nil {
+		return 0, 0, nil, fmt.Errorf("lookup supplementary groups for %s: %w", account.Username, err)
+	}
+	groups = make([]uint32, 0, len(groupIDs))
+	for _, group := range groupIDs {
+		id, err := strconv.ParseUint(group, 10, 32)
+		if err != nil || id == uint64(^uint32(0)) {
+			return 0, 0, nil, fmt.Errorf("invalid helper supplementary GID %q", group)
+		}
+		groups = append(groups, uint32(id))
+	}
+	return uint32(parsedUID), uint32(parsedGID), groups, nil
 }
 
 func stageRunningHelper(dir, path string) error {
