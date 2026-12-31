@@ -16,6 +16,42 @@ import (
 	"github.com/frankwei98/sys-bootstrap/internal/types"
 )
 
+func TestNodeModuleInstallsPnpmWithoutCorepack(t *testing.T) {
+	home := t.TempDir()
+	binDir := t.TempDir()
+	nvmDir := filepath.Join(home, ".nvm")
+	if err := os.Mkdir(nvmDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The nvm fixture supplies a Node environment with npm but no Corepack.
+	if err := os.WriteFile(filepath.Join(nvmDir, "nvm.sh"), []byte(`export PATH="$NODE_TEST_BIN"`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NODE_TEST_BIN", binDir)
+	t.Setenv("NVM_DIR", nvmDir)
+	t.Setenv("BASH_ENV", "")
+	writeFakeCommand(t, binDir, "node", "#!/bin/sh\nexit 0\n")
+	writeFakeCommand(t, binDir, "bun", "#!/bin/sh\nexit 0\n")
+	writeFakeCommand(t, binDir, "npm", `#!/bin/sh
+[ "$*" = "install --global pnpm" ] || exit 1
+printf '#!/bin/sh\nexit 0\n' > "$NODE_TEST_BIN/pnpm"
+/bin/chmod +x "$NODE_TEST_BIN/pnpm"
+`)
+
+	log, err := logging.New(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	sys := &system.Context{CurrentUser: &user.User{HomeDir: home}}
+	if err := NewNodeModule().Run(context.Background(), sys, &types.Config{}, log); err != nil {
+		t.Fatal(err)
+	}
+	if !system.NvmCommandExistsForContext(sys, "pnpm") {
+		t.Fatal("pnpm was not installed with npm")
+	}
+}
+
 func TestNodeModuleRunCancellationStopsNVMDownload(t *testing.T) {
 	originalCommandExists := nodeCommandExistsFn
 	nodeCommandExistsFn = func(string) bool { return true }
