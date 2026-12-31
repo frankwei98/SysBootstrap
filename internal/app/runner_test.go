@@ -500,3 +500,38 @@ func TestRunnerTrustsUnsatisfiedCheckEvenWhenPlanHasNoSteps(t *testing.T) {
 		t.Fatal("expected authoritative unsatisfied check to run the module")
 	}
 }
+
+func TestRunResultModuleCompletedTracksOnlySuccessfulRuns(t *testing.T) {
+	registry := modules.NewRegistry()
+	succeeded := &runnerTestModule{id: "succeeded"}
+	skipped := &runnerTestModule{id: "skipped", satisfied: true}
+	failedOpt := &runnerTestModule{id: "node", runErr: errors.New("install failed")}
+	dependent := &runnerTestModule{id: "ai", deps: []string{"node"}}
+	for _, m := range []modules.Module{succeeded, skipped, failedOpt, dependent} {
+		registry.Register(m)
+	}
+
+	log, err := logging.New(true)
+	if err != nil {
+		t.Fatalf("logging.New() failed: %v", err)
+	}
+	defer log.Close()
+
+	runner := NewRunner(registry, &system.Context{}, log)
+	result, err := runner.RunWithResult(context.Background(), &types.Config{}, []string{"succeeded", "skipped", "node", "ai"})
+	if err != nil {
+		t.Fatalf("RunWithResult() unexpected fatal error: %v", err)
+	}
+	if !result.ModuleCompleted("succeeded") {
+		t.Error("expected succeeded module to be marked completed")
+	}
+	if result.ModuleCompleted("skipped") {
+		t.Error("expected skipped satisfied module not to be marked completed")
+	}
+	if result.ModuleCompleted("node") {
+		t.Error("expected failed optional module not to be marked completed")
+	}
+	if result.ModuleCompleted("ai") {
+		t.Error("expected dependent skipped due to failed dependency not to be marked completed")
+	}
+}
