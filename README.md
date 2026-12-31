@@ -184,7 +184,7 @@ That keeps the tool simple while still making repeat usage less annoying.
 - nvm installer and bun release assets are checksum-verified in the module flow
 - modules are designed to be re-runnable
 - logs are written to `~/.local/state/sys-bootstrap/logs`
-- `uninstall` removes user-level tools and cleans shell rc entries
+- `uninstall` removes user-level tools in their standard directories and cleans shell rc entries. Custom install directories require manual cleanup.
 
 ## Supported Systems
 

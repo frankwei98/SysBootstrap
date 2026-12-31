@@ -637,17 +637,41 @@ func cleanSingleRC(ctx context.Context, rcFile string, patterns []*regexp.Regexp
 	return removed, nil
 }
 
+// Environment overrides identify candidates, but cannot establish exclusive
+// ownership of a directory. Only recursively delete a selected tool's standard
+// directories. Custom locations may be shared prefixes and need manual cleanup.
+func standardUninstallDir(home, id, dir string) bool {
+	switch id {
+	case "nvm":
+		return dir == filepath.Join(home, ".nvm")
+	case "bun":
+		return dir == filepath.Join(home, ".bun")
+	case "pnpm":
+		return dir == filepath.Join(home, ".local", "share", "pnpm") ||
+			dir == filepath.Join(home, ".config", "pnpm")
+	}
+	return false
+}
+
 // ValidateUninstallPlan performs every path-safety check that can reject an
 // uninstall before the plan is displayed or any package command is run.
 func ValidateUninstallPlan(plan UninstallPlan, homeDir string) error {
 	var failures []error
 	itemIDs := make([]string, len(plan.Items))
+	allowedDirs := make(map[string]bool)
 	for i, item := range plan.Items {
 		itemIDs[i] = item.ID
+		for _, dir := range item.Dirs {
+			if standardUninstallDir(homeDir, item.ID, dir) {
+				allowedDirs[dir] = true
+			}
+		}
 	}
 	for _, dir := range plan.DirsToDelete {
 		if err := ValidatePathSafety(dir, homeDir); err != nil {
 			failures = append(failures, fmt.Errorf("unsafe uninstall path %s: %w", dir, err))
+		} else if !allowedDirs[dir] {
+			failures = append(failures, fmt.Errorf("unsafe uninstall path %s: only standard tool directories can be removed automatically; review custom locations manually", dir))
 		}
 	}
 	for _, rcFile := range plan.RCFiles {
