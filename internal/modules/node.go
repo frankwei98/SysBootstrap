@@ -87,7 +87,7 @@ func (m *NodeModule) Plan(ctx context.Context, sys *system.Context, cfg *types.C
 		return nil, err
 	}
 	if !system.NvmCommandExistsForContextWithContext(ctx, sys, "pnpm") {
-		steps = append(steps, types.Step{Module: "node", Title: "Install pnpm", Detail: "via corepack"})
+		steps = append(steps, types.Step{Module: "node", Title: "Install pnpm", Detail: "via Corepack when available, otherwise npm"})
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -179,8 +179,11 @@ func (m *NodeModule) Run(ctx context.Context, sys *system.Context, cfg *types.Co
 			return err
 		}
 		log.Info("Installing pnpm...")
-		script := `corepack enable
-corepack prepare pnpm@latest --activate`
+		script := `if command -v corepack >/dev/null 2>&1; then
+  corepack enable && corepack prepare pnpm@latest --activate
+else
+  npm install --global pnpm
+fi`
 		if res, err := system.RunInNvmShellForContextWithContext(ctx, sys, script); err != nil || res.ExitCode != 0 {
 			return formatCommandErrorForContext(ctx, "pnpm installation failed", res, err)
 		}
