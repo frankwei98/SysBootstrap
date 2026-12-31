@@ -37,25 +37,33 @@ func TestBuildDockerCheckMessage(t *testing.T) {
 }
 
 func TestDockerPlanUsesConfiguredUser(t *testing.T) {
+	origLookupUser := dockerLookupUserFn
+	dockerLookupUserFn = func(string) (*user.User, error) { return nil, errors.New("no such user") }
+	t.Cleanup(func() { dockerLookupUserFn = origLookupUser })
+
 	m := NewDockerModule()
 	sys := &system.Context{
 		CurrentUser: &user.User{Username: "root", HomeDir: "/root"},
 		Arch:        "linux/amd64",
+		OSID:        "debian",
+		OSCodename:  "bookworm",
 	}
 	cfg := &types.Config{DockerUser: "deploy"}
+	if _, err := m.Plan(context.Background(), sys, cfg); err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("Plan with missing standalone target: %v", err)
+	}
+
+	cfg.NewUsername = "deploy"
 	steps, err := m.Plan(context.Background(), sys, cfg)
 	if err != nil {
-		t.Fatalf("Plan failed: %v", err)
+		t.Fatalf("Plan with a user created earlier in the same run: %v", err)
 	}
-	found := false
 	for _, step := range steps {
 		if step.Title == "Add user to docker group" && step.Detail == "deploy" {
-			found = true
+			return
 		}
 	}
-	if !found {
-		t.Fatalf("expected docker plan to mention configured target user, got %#v", steps)
-	}
+	t.Fatalf("expected docker plan to mention configured target user, got %#v", steps)
 }
 
 func TestDockerRepoConfiguredDetectsOfficialRepo(t *testing.T) {
@@ -145,7 +153,7 @@ func TestDockerPlanNoStepsWhenAlreadySatisfied(t *testing.T) {
 	sys := &system.Context{
 		CurrentUser: &user.User{Username: "root", HomeDir: "/root"},
 	}
-	cfg := &types.Config{DockerUser: "deploy"}
+	cfg := &types.Config{DockerUser: "root"}
 
 	steps, err := m.Plan(context.Background(), sys, cfg)
 	if err != nil {
@@ -179,7 +187,7 @@ func TestDockerPlanSkipsRepoSetupWhenDockerAlreadyPresent(t *testing.T) {
 	dockerRepoConfiguredFn = func(_ *system.Context) bool { return false }
 
 	m := NewDockerModule()
-	steps, err := m.Plan(context.Background(), &system.Context{}, &types.Config{DockerUser: "deploy"})
+	steps, err := m.Plan(context.Background(), &system.Context{}, &types.Config{DockerUser: "root"})
 	if err != nil {
 		t.Fatalf("Plan failed: %v", err)
 	}
@@ -405,30 +413,21 @@ func TestEnsureDockerRepoWritesValidSourceEntry(t *testing.T) {
 		return &system.Result{ExitCode: 0}, nil
 	}
 	dockerRunWithContextFn = func(_ context.Context, name string, args ...string) (*system.Result, error) {
-		switch {
-		case name == "bash" && len(args) >= 2 && args[0] == "-lc":
-			script := args[1]
-			if err := os.MkdirAll(filepath.Dir(keyPath), 0o755); err != nil {
+		switch name {
+		case "curl":
+			if !strings.Contains(strings.Join(args, " "), "--max-time") {
+				t.Fatalf("curl missing timeout: %v", args)
+			}
+			keyFile := args[len(args)-2]
+			if !strings.HasPrefix(filepath.Base(filepath.Dir(keyFile)), "sys-bootstrap-docker-") {
+				t.Fatalf("unexpected key staging path: %s", keyFile)
+			}
+			if err := os.WriteFile(keyFile, []byte("dummy"), 0o600); err != nil {
 				return nil, err
 			}
-			if err := os.WriteFile(keyPath, []byte("dummy"), 0o644); err != nil {
-				return nil, err
-			}
-			start := strings.Index(script, "cat > ")
-			if start == -1 {
-				t.Fatalf("script missing repo heredoc:\n%s", script)
-			}
-			if strings.Contains(script, "signed-by='") || strings.Contains(script, "signed-by=\"") {
-				t.Fatalf("script should not quote signed-by value:\n%s", script)
-			}
-			if !strings.Contains(script, "mktemp") || strings.Contains(script, "/tmp/sys-bootstrap-docker.gpg") {
-				t.Fatalf("script must use a private temporary GPG key path:\n%s", script)
-			}
-			repoLine := "deb [arch=arm64 signed-by=" + keyPath + "] https://download.docker.com/linux/debian trixie stable\n"
-			if err := os.WriteFile(repoPath, []byte(repoLine), 0o644); err != nil {
-				return nil, err
-			}
-			return &system.Result{ExitCode: 0}, nil
+			return &system.Result{}, nil
+		case "gpg":
+			return &system.Result{Stdout: "pub:::::::::\nfpr:::::::::" + dockerRepoKeyFingerprint + ":\n"}, nil
 		default:
 			t.Fatalf("unexpected command: %s %v", name, args)
 			return nil, nil
@@ -499,6 +498,29 @@ func TestDockerRepoInfoRejectsUnknownOrIncompleteDistribution(t *testing.T) {
 	}
 	if _, _, err := dockerRepoInfo(&system.Context{OSID: "ubuntu"}); err == nil {
 		t.Fatal("expected missing Docker repository codename to be rejected")
+	}
+}
+
+func TestDockerRepoInfoUsesExplicitUbuntuBaseCodename(t *testing.T) {
+	sys := &system.Context{
+		OSID: "linuxmint", OSIDLike: []string{"ubuntu", "debian"},
+		OSCodename: "wilma", UbuntuCodename: "noble",
+	}
+	os, suite, err := dockerRepoInfo(sys)
+	if err != nil || os != "ubuntu" || suite != "noble" {
+		t.Fatalf("dockerRepoInfo = %q, %q, %v", os, suite, err)
+	}
+}
+
+func TestDockerRepoKeyFingerprintRejectsMissingAndAdditionalKeys(t *testing.T) {
+	for _, output := range []string{
+		"pub:::::::::\nfpr:::::::::WRONG:\n",
+		"pub:::::::::\nfpr:::::::::" + dockerRepoKeyFingerprint + ":\npub:::::::::\nfpr:::::::::ANOTHER:\n",
+		"pub:::::::::\nfpr:::::::::WRONG:\nsub:::::::::\nfpr:::::::::" + dockerRepoKeyFingerprint + ":\n",
+	} {
+		if err := verifyDockerRepoKeyFingerprint(output); err == nil {
+			t.Fatalf("accepted unexpected key listing %q", output)
+		}
 	}
 }
 
