@@ -29,7 +29,7 @@ func RunSelfAsUser(ctx context.Context, account *user.User, modeName, modeValue 
 		return nil, err
 	}
 
-	dir, err := os.MkdirTemp("/tmp", "sys-bootstrap-helper-")
+	dir, err := newHelperStageDir()
 	if err != nil {
 		return nil, fmt.Errorf("create helper staging directory: %w", err)
 	}
