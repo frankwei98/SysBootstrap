@@ -1406,6 +1406,21 @@ func TestFormatUninstallPlan_EmptyPlan(t *testing.T) {
 	}
 }
 
+func TestFormatUninstallPlanShowsSelectedManualDirectories(t *testing.T) {
+	home := t.TempDir()
+	selected := filepath.Join(home, "custom-nvm")
+	unselected := filepath.Join(home, "custom-bun")
+	items := []UninstallItem{
+		{ID: "nvm", ManualDirs: []string{selected}},
+		{ID: "bun", ManualDirs: []string{unselected}},
+	}
+	preview := FormatUninstallPlan(BuildUninstallPlan(items, home, "nvm"))
+	want := i18n.T("uninstall_plan_manual_dirs") + "\n  - " + selected + "\n\n"
+	if preview != want {
+		t.Fatalf("manual-only preview = %q, want %q", preview, want)
+	}
+}
+
 func TestFormatUninstallPlan_DirsOnly(t *testing.T) {
 	plan := UninstallPlan{
 		DirsToDelete: []string{"/home/user/.nvm"},

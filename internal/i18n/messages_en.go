@@ -163,6 +163,7 @@ var enMessages = map[string]string{
 	"uninstall_manual_dir":            "Custom directory requires manual cleanup: %s",
 	"uninstall_plan_title":            "Uninstall Plan:",
 	"uninstall_plan_dirs":             "Directories to delete:",
+	"uninstall_plan_manual_dirs":      "Directories requiring manual cleanup",
 	"uninstall_plan_cmds":             "Commands to run:",
 	"uninstall_plan_rc":               "Shell RC files to clean:",
 	"uninstall_select_items":          "Select items to uninstall",

@@ -163,6 +163,7 @@ var zhCNMessages = map[string]string{
 	"uninstall_manual_dir":            "自定义目录须手动清理：%s",
 	"uninstall_plan_title":            "卸载计划：",
 	"uninstall_plan_dirs":             "将删除的目录：",
+	"uninstall_plan_manual_dirs":      "需手动清理的目录",
 	"uninstall_plan_cmds":             "将执行的命令：",
 	"uninstall_plan_rc":               "将清理的 Shell RC 文件：",
 	"uninstall_select_items":          "选择要卸载的项目",
