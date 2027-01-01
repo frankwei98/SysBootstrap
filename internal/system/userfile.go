@@ -173,13 +173,13 @@ func openDirectoryPath(path string, trustedTarget bool) (*os.File, error) {
 		if trustedTarget {
 			var stat unix.Stat_t
 			err = unix.Fstat(int(child.Fd()), &stat)
-			if err != nil || stat.Uid != 0 || stat.Mode&0o022 != 0 {
+			if err == nil {
+				err = validateManagedHomeTargetComponent(componentPath, &stat)
+			}
+			if err != nil {
 				_ = child.Close()
 				_ = current.Close()
-				if err != nil {
-					return nil, err
-				}
-				return nil, fmt.Errorf("managed /home target component %s must be root-owned and writable only by its owner", componentPath)
+				return nil, err
 			}
 		}
 		if err := current.Close(); err != nil {
@@ -190,6 +190,13 @@ func openDirectoryPath(path string, trustedTarget bool) (*os.File, error) {
 		currentPath = componentPath
 	}
 	return current, nil
+}
+
+func validateManagedHomeTargetComponent(path string, stat *unix.Stat_t) error {
+	if stat.Uid != 0 || stat.Mode&0o022 != 0 {
+		return fmt.Errorf("managed /home target component %s must be root-owned and writable only by its owner", path)
+	}
+	return nil
 }
 
 // A Linux /home alias can be provisioned by the administrator. Follow it

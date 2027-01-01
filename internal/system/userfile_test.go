@@ -3,8 +3,9 @@ package system
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestOpenInvokingUserFileBeneathRejectsAncestorSymlink(t *testing.T) {
@@ -50,19 +51,25 @@ func TestOpenInvokingUserFileBeneathCreatesAndReopens(t *testing.T) {
 	}
 }
 
-func TestManagedHomeTargetRejectsUntrustedAncestors(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("Linux home alias policy")
+func TestValidateManagedHomeTargetComponent(t *testing.T) {
+	// Test the policy on a single validated directory independently of the
+	// test process's UID and the ownership and mode of its temporary ancestors.
+	tests := []struct {
+		name    string
+		stat    unix.Stat_t
+		wantErr bool
+	}{
+		{"root-owned and owner-writable", unix.Stat_t{Uid: 0, Mode: unix.S_IFDIR | 0o755}, false},
+		{"root-owned and group-writable", unix.Stat_t{Uid: 0, Mode: unix.S_IFDIR | 0o775}, true},
+		{"root-owned and other-writable", unix.Stat_t{Uid: 0, Mode: unix.S_IFDIR | 0o757}, true},
+		{"non-root and owner-writable", unix.Stat_t{Uid: 1000, Mode: unix.S_IFDIR | 0o755}, true},
 	}
-	path := filepath.Join(t.TempDir(), "home")
-	if err := os.Mkdir(path, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(path, 0o777); err != nil {
-		t.Fatal(err)
-	}
-	if dir, err := openDirectoryPath(path, true); err == nil {
-		_ = dir.Close()
-		t.Fatal("trusted traversal accepted a writable directory")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateManagedHomeTargetComponent("/mnt/homes", &tt.stat)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("managed home directory check = %v, want error: %v", err, tt.wantErr)
+			}
+		})
 	}
 }
