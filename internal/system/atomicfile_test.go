@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -123,6 +124,65 @@ func TestWriteFileAtomicallyWithOwnerAndXattrsRestoresMetadata(t *testing.T) {
 	}
 	if info.Mode().Perm() != 0o640 {
 		t.Fatalf("mode = %o, want 640", info.Mode().Perm())
+	}
+}
+
+func TestAtomicOwnershipRequiresAnExplicitGroupFallback(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires an unprivileged caller")
+	}
+	groups, err := os.Getgroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(path, []byte("original"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var originalStat unix.Stat_t
+	if err := unix.Stat(path, &originalStat); err != nil {
+		t.Fatal(err)
+	}
+	unavailableGID := 1
+	for unavailableGID == os.Getegid() || unavailableGID == int(originalStat.Gid) || slices.Contains(groups, unavailableGID) {
+		unavailableGID++
+	}
+
+	err = WriteFileAtomicallyWithOwner(path, []byte("wrong"), 0o640, os.Geteuid(), unavailableGID)
+	if !errors.Is(err, unix.EPERM) {
+		t.Fatalf("strict replacement returned %v, want EPERM", err)
+	}
+	unchanged, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(original, unchanged) {
+		t.Fatal("strict replacement exchanged the original inode")
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "original" {
+		t.Fatalf("contents after strict replacement = %q, %v", got, err)
+	}
+	if entries, err := os.ReadDir(filepath.Dir(path)); err != nil || len(entries) != 1 {
+		t.Fatalf("directory after strict replacement = %v, %v", entries, err)
+	}
+
+	reportedGID, err := WriteFileAtomicallyAllowGroupFallback(path, []byte("updated"), 0o640, os.Geteuid(), unavailableGID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var written unix.Stat_t
+	if err := unix.Stat(path, &written); err != nil {
+		t.Fatal(err)
+	}
+	if reportedGID != int(written.Gid) || reportedGID == unavailableGID || int(written.Uid) != os.Geteuid() {
+		t.Fatalf("reported GID = %d, file owner = %d:%d, unavailable GID = %d", reportedGID, written.Uid, written.Gid, unavailableGID)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "updated" {
+		t.Fatalf("contents after fallback = %q, %v", got, err)
 	}
 }
 
