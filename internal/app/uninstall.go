@@ -357,15 +357,25 @@ type UninstallPlan struct {
 	DirsToDelete []string
 	Commands     []string
 	RCFiles      []string
+
+	protectedDirs []string
 }
 
-// BuildUninstallPlan creates a plan for the given uninstall items.
-func BuildUninstallPlan(items []UninstallItem, homeDir string) UninstallPlan {
-	plan := UninstallPlan{
-		Items: items,
+// BuildUninstallPlan plans the selected items (all by default) and protects
+// custom installation paths from the entire scan.
+func BuildUninstallPlan(items []UninstallItem, homeDir string, selectedIDs ...string) UninstallPlan {
+	var plan UninstallPlan
+	selected := make(map[string]bool, len(selectedIDs))
+	for _, id := range selectedIDs {
+		selected[id] = true
 	}
-
 	for _, item := range items {
+		plan.protectedDirs = append(plan.protectedDirs, item.ManualDirs...)
+		if len(selected) > 0 && !selected[item.ID] {
+			continue
+		}
+		plan.Items = append(plan.Items, item)
+
 		// Collect directories
 		for _, d := range item.Dirs {
 			// Keep even unsafe paths in the plan so ExecuteUninstall can report
@@ -638,6 +648,30 @@ func standardUninstallDir(home, id, dir string) bool {
 	return false
 }
 
+// A custom directory can also refer to a standard deletion tree through an
+// alias elsewhere in the user's home.
+func protectedUninstallDir(root string, protectedDirs []string) string {
+	if len(protectedDirs) == 0 {
+		return ""
+	}
+	contains := func(parent, child string) bool {
+		rel, err := filepath.Rel(parent, child)
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	realRoot, rootErr := resolveExistingPath(root)
+	for _, path := range protectedDirs {
+		if contains(root, path) {
+			return path
+		}
+		if rootErr == nil {
+			if realPath, err := resolveExistingPath(path); err == nil && contains(realRoot, realPath) {
+				return path
+			}
+		}
+	}
+	return ""
+}
+
 // ValidateUninstallPlan performs every path-safety check that can reject an
 // uninstall before the plan is displayed or any package command is run.
 func ValidateUninstallPlan(plan UninstallPlan, homeDir string) error {
@@ -657,6 +691,8 @@ func ValidateUninstallPlan(plan UninstallPlan, homeDir string) error {
 			failures = append(failures, fmt.Errorf("unsafe uninstall path %s: %w", dir, err))
 		} else if !allowedDirs[dir] {
 			failures = append(failures, fmt.Errorf("unsafe uninstall path %s: only standard tool directories can be removed automatically; review custom locations manually", dir))
+		} else if conflict := protectedUninstallDir(dir, plan.protectedDirs); conflict != "" {
+			failures = append(failures, fmt.Errorf("unsafe uninstall path %s: removing it would affect custom installation %s; review both paths for manual cleanup", dir, conflict))
 		}
 	}
 	for _, rcFile := range plan.RCFiles {

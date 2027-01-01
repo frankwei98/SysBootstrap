@@ -1187,6 +1187,50 @@ func TestValidateUninstallPlanRejectsUnsafePathBeforePreview(t *testing.T) {
 	}
 }
 
+func TestValidateUninstallPlanProtectsCustomInstallations(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, ".nvm")
+	nested := filepath.Join(root, "custom-tool")
+	alias := filepath.Join(home, "custom-alias")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(nested, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name   string
+		custom string
+		reject bool
+	}{
+		{name: "same directory", custom: root, reject: true},
+		{name: "nested directory", custom: nested, reject: true},
+		{name: "alias", custom: alias, reject: true},
+		{name: "prefix sibling", custom: root + "-custom"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			items := []UninstallItem{
+				{ID: "nvm", Dirs: []string{root}},
+				{ID: "bun", ManualDirs: []string{tt.custom}},
+			}
+			selectedPlan := BuildUninstallPlan(items, home, "nvm")
+			if len(selectedPlan.Items) != 1 || selectedPlan.Items[0].ID != "nvm" {
+				t.Fatalf("expected only nvm in the selected plan: %+v", selectedPlan.Items)
+			}
+			for _, plan := range []UninstallPlan{selectedPlan, BuildUninstallPlan(items, home)} {
+				err := ValidateUninstallPlan(plan, home)
+				if tt.reject {
+					if err == nil || !strings.Contains(err.Error(), "would affect custom installation "+tt.custom) {
+						t.Fatalf("validation error = %v, want protection for %s", err, tt.custom)
+					}
+				} else if err != nil {
+					t.Fatalf("directory sharing only a prefix should be allowed: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestValidateUninstallPlanRejectsUnsafeRCBackupBeforePreview(t *testing.T) {
 	home := t.TempDir()
 	rcFile := filepath.Join(home, ".bashrc")

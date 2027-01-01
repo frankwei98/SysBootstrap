@@ -709,18 +709,7 @@ func UninstallCmd(ctx context.Context, args []string) error {
 		return fmt.Errorf("%s", i18n.T("uninstall_all_no_yes"))
 	}
 
-	// Filter plan to selected items only
-	selectedSet := make(map[string]bool)
-	for _, id := range selectedIDs {
-		selectedSet[id] = true
-	}
-	var selectedItems []app.UninstallItem
-	for _, item := range items {
-		if selectedSet[item.ID] {
-			selectedItems = append(selectedItems, item)
-		}
-	}
-	plan = app.BuildUninstallPlan(selectedItems, info.HomeDir)
+	plan = app.BuildUninstallPlan(items, info.HomeDir, selectedIDs...)
 	if err := app.ValidateUninstallPlan(plan, info.HomeDir); err != nil {
 		return err
 	}
