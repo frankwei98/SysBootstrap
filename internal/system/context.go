@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -117,16 +118,25 @@ func (ctx *Context) detectOS() error {
 		return fmt.Errorf("cannot detect OS: /etc/os-release not found")
 	}
 	defer f.Close()
+	return ctx.readOSRelease(f)
+}
 
+func (ctx *Context) readOSRelease(r io.Reader) error {
 	fields := make(map[string]string)
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
 		line := scanner.Text()
-		if idx := strings.Index(line, "="); idx > 0 {
-			key := line[:idx]
-			val := strings.Trim(line[idx+1:], "\"")
-			fields[key] = val
+		key, value, ok := strings.Cut(line, "=")
+		if !ok || key == "" {
+			continue
 		}
+		if len(value) >= 2 && (value[0] == '\'' || value[0] == '"') && value[len(value)-1] == value[0] {
+			value = value[1 : len(value)-1]
+		}
+		fields[key] = value
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("cannot read os-release: %w", err)
 	}
 
 	ctx.OSID = fields["ID"]

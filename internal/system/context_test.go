@@ -4,7 +4,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -43,6 +45,49 @@ func TestNewContext(t *testing.T) {
 		if ctx.OSID == "" {
 			t.Error("OSID should not be empty on Linux")
 		}
+	}
+}
+
+func TestReadOSRelease(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    Context
+	}{
+		{
+			name:    "unquoted",
+			content: "ID=debian\nVERSION_ID=12\nVERSION_CODENAME=bookworm\n",
+			want:    Context{OSID: "debian", OSIDLike: []string{}, OSVersion: "12", OSVersionMajor: 12, OSCodename: "bookworm"},
+		},
+		{
+			name: "single quotes",
+			content: "ID='linuxmint'\nID_LIKE='ubuntu debian'\nVERSION_ID='22.1'\n" +
+				"VERSION_CODENAME='xia'\nUBUNTU_CODENAME='noble'\n",
+			want: Context{
+				OSID: "linuxmint", OSIDLike: []string{"ubuntu", "debian"}, OSVersion: "22.1",
+				OSVersionMajor: 22, OSCodename: "xia", UbuntuCodename: "noble",
+			},
+		},
+		{
+			name: "double quotes",
+			content: "ID=\"ubuntu\"\nID_LIKE=\"debian\"\nVERSION_ID=\"24.04\"\n" +
+				"VERSION_CODENAME=\"noble\"\nUBUNTU_CODENAME=\"noble\"\n",
+			want: Context{
+				OSID: "ubuntu", OSIDLike: []string{"debian"}, OSVersion: "24.04",
+				OSVersionMajor: 24, OSCodename: "noble", UbuntuCodename: "noble",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var ctx Context
+			if err := ctx.readOSRelease(strings.NewReader(tt.content)); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(ctx, tt.want) {
+				t.Errorf("parsed os-release = %+v, want %+v", ctx, tt.want)
+			}
+		})
 	}
 }
 
