@@ -849,6 +849,18 @@ func FormatUninstallPlan(plan UninstallPlan) string {
 		fmt.Fprintln(&b)
 	}
 
+	var manualDirs []string
+	for _, item := range plan.Items {
+		manualDirs = append(manualDirs, item.ManualDirs...)
+	}
+	if len(manualDirs) > 0 {
+		fmt.Fprintln(&b, i18n.T("uninstall_plan_manual_dirs"))
+		for _, dir := range manualDirs {
+			fmt.Fprintf(&b, "  - %s\n", dir)
+		}
+		fmt.Fprintln(&b)
+	}
+
 	if len(plan.Commands) > 0 {
 		fmt.Fprintln(&b, i18n.T("uninstall_plan_cmds"))
 		for _, c := range plan.Commands {
