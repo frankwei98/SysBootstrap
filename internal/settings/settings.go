@@ -33,7 +33,8 @@ var (
 )
 
 type settingsHelperResponse struct {
-	Error string `json:"error,omitempty"`
+	Error   string `json:"error,omitempty"`
+	Warning string `json:"warning,omitempty"`
 }
 
 func init() {
@@ -51,7 +52,7 @@ func init() {
 			response.Error = fmt.Sprintf("resolve settings helper user: %v", err)
 		} else {
 			path := filepath.Join(current.HomeDir, ".config", "sys-bootstrap", "config.env")
-			if err := writeConfig(path, s, true); err != nil {
+			if err := writeConfig(path, s, true, func(warning string) { response.Warning = warning }); err != nil {
 				response.Error = err.Error()
 			}
 		}
@@ -126,7 +127,11 @@ func SaveUser(s Settings) error {
 	if path == "" {
 		return fmt.Errorf("cannot determine user config path")
 	}
-	return writeConfig(path, s, true)
+	return writeConfig(path, s, true, printSettingsWarning)
+}
+
+func printSettingsWarning(warning string) {
+	fmt.Fprintln(os.Stderr, "Warning:", warning)
 }
 
 func runUserSettingsHelper(s Settings) error {
@@ -158,13 +163,16 @@ func runUserSettingsHelper(s Settings) error {
 	if response.Error != "" {
 		return fmt.Errorf("user settings helper: %s", response.Error)
 	}
+	if response.Warning != "" {
+		printSettingsWarning(response.Warning)
+	}
 	return nil
 }
 
 // SaveSystem writes settings to the system config file.
 // Requires root privileges (used by installer).
 func SaveSystem(s Settings) error {
-	return writeConfig(SystemConfigPath, s, false)
+	return writeConfig(SystemConfigPath, s, false, nil)
 }
 
 // mergeFile reads a config file and overlays non-empty values onto s.
@@ -237,7 +245,7 @@ func isValidAptMirror(v string) bool {
 
 // writeConfig atomically writes a settings file.
 // Creates parent directories with 0755 and the file with 0644.
-func writeConfig(path string, s Settings, userScoped bool) error {
+func writeConfig(path string, s Settings, userScoped bool, warn func(string)) error {
 	dir := filepath.Dir(path)
 	if err := rejectConfigSymlinks(path, userScoped); err != nil {
 		return fmt.Errorf("refusing unsafe config path %s: %w", path, err)
@@ -264,7 +272,8 @@ func writeConfig(path string, s Settings, userScoped bool) error {
 		fmt.Fprintf(&b, "apt_mirror=%s\n", s.AptMirror)
 	}
 
-	if err := writeConfigAtomically(path, []byte(b.String())); err != nil {
+	warning, err := writeConfigAtomically(path, []byte(b.String()), userScoped)
+	if err != nil {
 		return fmt.Errorf("cannot write config %s: %w", path, err)
 	}
 	if userScoped {
@@ -272,30 +281,44 @@ func writeConfig(path string, s Settings, userScoped bool) error {
 			return fmt.Errorf("cannot set config file ownership: %w", err)
 		}
 	}
+	if warning != "" && warn != nil {
+		warn(warning)
+	}
 	return nil
 }
 
-func writeConfigAtomically(path string, data []byte) error {
+func writeConfigAtomically(path string, data []byte, userScoped bool) (string, error) {
 	f, info, err := system.OpenExistingFileNoFollow(path)
 	if os.IsNotExist(err) {
-		return system.WriteFileAtomically(path, data, 0o644)
+		return "", system.WriteFileAtomically(path, data, 0o644)
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	xattrs, xattrErr := system.CaptureFileXattrs(f)
 	closeErr := f.Close()
 	if xattrErr != nil {
-		return fmt.Errorf("capture existing extended attributes: %w", xattrErr)
+		return "", fmt.Errorf("capture existing extended attributes: %w", xattrErr)
 	}
 	if closeErr != nil {
-		return fmt.Errorf("close existing config: %w", closeErr)
+		return "", fmt.Errorf("close existing config: %w", closeErr)
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		return fmt.Errorf("capture existing config ownership")
+		return "", fmt.Errorf("capture existing config ownership")
 	}
-	return system.WriteFileAtomicallyWithOwnerAndXattrs(path, data, 0o644, int(stat.Uid), int(stat.Gid), xattrs)
+	uid, gid := int(stat.Uid), int(stat.Gid)
+	if !userScoped {
+		return "", system.WriteFileAtomicallyWithOwnerAndXattrs(path, data, 0o644, uid, gid, xattrs)
+	}
+	writtenGID, err := system.WriteFileAtomicallyAllowGroupFallback(path, data, 0o644, uid, gid, xattrs)
+	if err != nil {
+		return "", err
+	}
+	if writtenGID != gid {
+		return fmt.Sprintf("saved %s with GID %d because the previous GID %d could not be preserved", path, writtenGID, gid), nil
+	}
+	return "", nil
 }
 
 func rejectConfigSymlinks(path string, userScoped bool) error {
